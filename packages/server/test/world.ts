@@ -25,6 +25,7 @@ import {
   type Agent,
   federationHandler,
   Homeserver,
+  type HomeserverDeps,
   MemoryNet,
   MemoryStore,
   type TaskInput,
@@ -59,7 +60,13 @@ export interface World {
   jeamxnAgent: PrincipalId;
 }
 
-export async function world(): Promise<World> {
+/** Extra dependencies for either server, such as `lock` and `deliver`. */
+export interface WorldDeps {
+  ara?: Partial<HomeserverDeps>;
+  example?: Partial<HomeserverDeps>;
+}
+
+export async function world(extra: WorldDeps = {}): Promise<World> {
   const net = new MemoryNet();
   const clock = new ManualClock(T0);
   const ara = new Homeserver(
@@ -70,7 +77,7 @@ export async function world(): Promise<World> {
       // The 2025 key retired an hour before the test starts.
       oldKeys: [{ key: testKey("ara.ax ed25519:2025a"), expiredTs: T0 - 3_600_000 }],
     },
-    { store: new MemoryStore(), http: net, dns: net, clock },
+    { store: new MemoryStore(), http: net, dns: net, clock, ...extra.ara },
   );
   const example = new Homeserver(
     {
@@ -78,7 +85,7 @@ export async function world(): Promise<World> {
       apiHost: "hail.example.com",
       key: testKey("example.com ed25519:2026a"),
     },
-    { store: new MemoryStore(), http: net, dns: net, clock },
+    { store: new MemoryStore(), http: net, dns: net, clock, ...extra.example },
   );
   net.serve("ara.ax", "34.64.10.1", federationHandler(ara));
   net.serve("example.com", "34.64.20.1", federationHandler(example, { wellKnownOnly: true }));

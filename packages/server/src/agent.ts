@@ -6,6 +6,7 @@
  */
 import type {
   Artifact,
+  ConversationId,
   GrantId,
   Part,
   PrincipalId,
@@ -25,6 +26,12 @@ export interface TaskInput {
   root?: PrincipalId;
   /** Grant that let the task in. */
   grantId?: GrantId;
+  /**
+   * Conversation of the task. An agent that answers later passes it to
+   * `Homeserver.reportTask`. Absent for a bare A2A call, which has no
+   * conversation to report into.
+   */
+  conversation?: ConversationId;
 }
 
 /** What an agent produced. */
@@ -36,7 +43,22 @@ export interface TaskOutput {
   message?: Part[];
 }
 
+/**
+ * What an agent returns when it took the task and will answer later, for
+ * example after a queue runs it. The homeserver has already sent
+ * `TASK_STATE_WORKING`; the agent reports artifacts and the final state with
+ * `Homeserver.reportTask`.
+ */
+export interface TaskAccepted {
+  accepted: true;
+}
+
+/** True when the agent said it will answer later. */
+export function isAccepted(out: TaskOutput | TaskAccepted): out is TaskAccepted {
+  return (out as TaskAccepted).accepted === true;
+}
+
 /** A local agent. */
 export interface Agent {
-  perform(task: TaskInput): TaskOutput | Promise<TaskOutput>;
+  perform(task: TaskInput): TaskOutput | TaskAccepted | Promise<TaskOutput | TaskAccepted>;
 }

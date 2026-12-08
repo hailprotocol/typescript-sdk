@@ -91,7 +91,13 @@ import {
   SignatureError,
   verifyRequest,
 } from "@hailprotocol/signature";
-import type { Agent } from "./agent.ts";
+import {
+  type Agent,
+  isAccepted,
+  type TaskAccepted,
+  type TaskInput,
+  type TaskOutput,
+} from "./agent.ts";
 import {
   type BlockTarget,
   type Conversation,
@@ -161,7 +167,41 @@ export interface HomeserverDeps {
   nonces?: NonceStore;
   /** Operator exception for testing (spec/04 rule 3). */
   allowNonPublic?: Iterable<string>;
+  /**
+   * Runs `fn` while no other writer touches `conversation`. Every read and
+   * write that sequences or stores events of that conversation happens inside.
+   * Servers with several processes take a database lock here (for example a
+   * row lock in the transaction that `fn` writes in). Default: one lock in
+   * this process.
+   */
+  lock?: ConversationLock;
+  /**
+   * Hands over events for another server. Called inside `lock`, right after
+   * the events were stored, once per participant server; put the delivery in
+   * an outbox in the same transaction and return without waiting for the
+   * network. A worker later calls `Homeserver.deliverNow` and retries with
+   * the same `txnId` (spec/06 Section 4). Default: the homeserver sends right
+   * after the lock and only records failures.
+   */
+  deliver?: (delivery: Delivery) => Promise<void>;
 }
+
+/** The lock that `HomeserverDeps.lock` provides. */
+export type ConversationLock = <T>(
+  conversation: ConversationId,
+  fn: () => Promise<T>,
+) => Promise<T>;
+
+/** One transaction for one server, as `HomeserverDeps.deliver` receives it. */
+export interface Delivery {
+  server: ServerName;
+  /** Keep it for every retry, so the receiver answers a repeat from its stored result. */
+  txnId: Opaque;
+  transaction: Transaction;
+}
+
+/** How long a task waits for owner approval when the request sets no deadline (spec/07 Section 4, rule 6). */
+export const APPROVAL_WAIT_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** The five owner answers of spec/08 Section 3. */
 export type OwnerAnswerKind = "accept" | "acceptModified" | "acceptOnce" | "decline" | "block";
@@ -226,9 +266,10 @@ export class Homeserver {
   readonly #clock: Clock;
   readonly #nonces: NonceStore;
   readonly #seq = new Lock();
+  readonly #lockDep: ConversationLock | undefined;
+  readonly #deliver: ((delivery: Delivery) => Promise<void>) | undefined;
   readonly #agents = new Map<string, Agent>();
   readonly #owners = new Map<string, PrincipalId | undefined>();
-  readonly #approvals = new Map<string, ConversationId>();
   readonly #failures: string[] = [];
 
   constructor(config: HomeserverConfig, deps: HomeserverDeps) {
@@ -240,7 +281,7 @@ export class Homeserver {
       apiHost: config.apiHost,
       key: config.key,
       oldKeys: config.oldKeys ?? [],
-      software: config.software ?? { name: "hailprotocol-typescript", version: "0.1.0" },
+      software: config.software ?? { name: "hailprotocol-typescript", version: "0.2.0" },
       organization: config.organization ?? [],
       deny: config.deny ?? [],
       federation: config.federation ?? true,
@@ -248,6 +289,8 @@ export class Homeserver {
     this.store = deps.store;
     this.#clock = deps.clock ?? systemClock;
     this.#nonces = deps.nonces ?? new MemoryNonceStore();
+    this.#lockDep = deps.lock;
+    this.#deliver = deps.deliver;
     this.client = new HailClient({
       key: config.key,
       http: deps.http,
@@ -294,6 +337,9 @@ export class Homeserver {
       specVersions: [SPEC_VERSION],
       conversationVersions: [CONVERSATION_VERSION],
       extensions: [EXTENSION_URI],
+      ...(this.config.organization.length > 0
+        ? { organization: this.config.organization.map((s) => parseServerName(s)) }
+        : {}),
     };
   }
 
@@ -348,7 +394,7 @@ export class Homeserver {
       handle: makeHandle(localpart, this.serverName),
       kind,
       name,
-      contactPolicy: kind === "agent" ? "owner" : "contacts",
+      contactPolicy: kind === "agent" ? "owner" : "knock",
       publicSkills: [],
       skills: [],
       contacts: [],
@@ -758,11 +804,11 @@ export class Homeserver {
         principal: invitee,
       }),
     ];
-    const after = await this.#seq.run(async () => {
+    const after = await this.#lock(id, async () => {
       const conv = newConversation(id);
       for (const ev of events) await this.#sequenceInto(conv, ev);
-      await this.store.putConversation(conv);
-      return [{ fanOut: id, events: conv.events }] as After[];
+      await this.#save(conv, 0);
+      return this.#enqueue(conv, conv.events);
     });
     await this.#runAfter(after);
     return id;
@@ -875,9 +921,10 @@ export class Homeserver {
     const ev = await this.#buildEvent(sender, conversation, type, content, chain);
     const host = serverNameOf(conversation);
     if (host === this.serverName) {
-      const [id, after] = await this.#seq.run(async () => {
+      const [id, after] = await this.#lock(conversation, async () => {
         const conv = await this.store.conversation(conversation);
         if (!conv) throw notFound();
+        const start = nextDepth(conv);
         const joining = ev.type === "hail.member" && ev.content.membership === "join";
         if (!(isJoined(conv, sender) || (joining && isInvited(conv, sender))))
           throw forbidden("not a member");
@@ -885,8 +932,8 @@ export class Homeserver {
           Homeserver.#performerOf(conv, sender, ev.content as unknown as TaskRequest);
         const id = await this.#sequenceInto(conv, ev);
         const stored = conv.events[conv.events.length - 1] as HailEvent;
-        await this.store.putConversation(conv);
-        const after: After[] = [{ fanOut: conversation, events: [stored] }];
+        await this.#save(conv, start);
+        const after: After[] = await this.#enqueue(conv, [stored]);
         if (stored.type === "hail.task.request")
           after.push({ runTask: conversation, task: stored.content.taskId as TaskId });
         return [id, after] as const;
@@ -979,7 +1026,7 @@ export class Homeserver {
   /** Owner inbox: tasks waiting for approval. */
   async pendingApprovals(owner: PrincipalId): Promise<TaskId[]> {
     const out: TaskId[] = [];
-    for (const [taskId, convId] of this.#approvals) {
+    for (const { taskId, conversation: convId } of await this.store.approvals()) {
       const task = (await this.store.conversation(convId))?.tasks[taskId];
       if (!task) continue;
       try {
@@ -994,13 +1041,74 @@ export class Homeserver {
 
   /** Owner action: approves a task waiting in `TASK_STATE_AUTH_REQUIRED`. */
   async approveTask(owner: PrincipalId, taskId: TaskId): Promise<void> {
-    const convId = this.#approvals.get(taskId);
+    const convId = (await this.store.approval(taskId))?.conversation;
     if (!convId) throw notFound();
     const task = (await this.store.conversation(convId))?.tasks[taskId];
     if (!task) throw notFound();
     await this.#requireOwner(owner, task.performer);
-    this.#approvals.delete(taskId);
+    await this.store.deleteApproval(taskId);
     await this.#execute(convId, task);
+  }
+
+  /** Owner action: declines a task waiting for approval; the performer sends `TASK_STATE_REJECTED`. */
+  async declineTask(owner: PrincipalId, taskId: TaskId): Promise<void> {
+    const convId = (await this.store.approval(taskId))?.conversation;
+    if (!convId) throw notFound();
+    const task = (await this.store.conversation(convId))?.tasks[taskId];
+    if (!task) throw notFound();
+    await this.#requireOwner(owner, task.performer);
+    await this.store.deleteApproval(taskId);
+    await this.#endWaiting(convId, task, "TASK_STATE_REJECTED", "The owner declined this task.");
+  }
+
+  /**
+   * Ends every task whose approval wait ran out with `TASK_STATE_FAILED`
+   * (spec/07 Section 4, rule 6). Call it from a timer. Returns the tasks it ended.
+   */
+  async expireApprovals(): Promise<TaskId[]> {
+    const now = this.#now();
+    const ended: TaskId[] = [];
+    for (const a of await this.store.approvals()) {
+      if (a.untilTs > now) continue;
+      await this.store.deleteApproval(a.taskId);
+      const task = (await this.store.conversation(a.conversation))?.tasks[a.taskId];
+      if (!task || isTerminal(task.state)) continue;
+      await this.#endWaiting(
+        a.conversation,
+        task,
+        "TASK_STATE_FAILED",
+        "The owner did not answer in time.",
+      );
+      ended.push(a.taskId);
+    }
+    return ended;
+  }
+
+  async #endWaiting(
+    convId: ConversationId,
+    task: TaskRecord,
+    state: TaskState,
+    why: string,
+  ): Promise<void> {
+    const s: TaskStatus = { taskId: task.id, state, message: [text(why)] };
+    await this.sendEvent(task.performer, convId, "hail.task.status", s as unknown as JsonObject);
+  }
+
+  /**
+   * Reports on a task as its local performer, for an agent that returned
+   * `{ accepted: true }`: artifacts first, then the state. A state that is not
+   * final may be followed by more reports.
+   */
+  async reportTask(
+    conversation: ConversationId,
+    taskId: TaskId,
+    output: TaskOutput,
+  ): Promise<void> {
+    const task = (await this.store.conversation(conversation))?.tasks[taskId];
+    if (!task) throw notFound();
+    if (!this.#isLocal(task.performer)) throw forbidden("the performer is not on this server");
+    if (isTerminal(task.state)) throw badEvent("the task already ended");
+    await this.#report(conversation, task, output);
   }
 
   async #runTask(convId: ConversationId, taskId: TaskId): Promise<void> {
@@ -1010,7 +1118,12 @@ export class Homeserver {
     const g = task.grantId ? await this.store.grant(task.grantId) : undefined;
     const approval = g ? approvalOf(g.grant, task.skill) : "auto";
     if (approval === "ask") {
-      this.#approvals.set(taskId, convId);
+      const deadline = (task.request.content as unknown as TaskRequest).budget?.deadlineTs;
+      await this.store.putApproval({
+        taskId,
+        conversation: convId,
+        untilTs: deadline ?? this.#now() + APPROVAL_WAIT_MS,
+      });
       const reason: AuthReason = "ownerApproval";
       const status: TaskStatus = {
         taskId,
@@ -1048,11 +1161,7 @@ export class Homeserver {
     }
     const handler = this.#agents.get(p);
     const req = task.request.content as unknown as TaskRequest;
-    let output: {
-      artifacts: import("@hailprotocol/core").Artifact[];
-      state: TaskState;
-      message?: Part[];
-    };
+    let output: TaskOutput | TaskAccepted;
     if (!handler)
       output = {
         artifacts: [],
@@ -1060,16 +1169,23 @@ export class Homeserver {
         message: [text("No agent is running.")],
       };
     else {
-      const input: import("./agent.ts").TaskInput = {
+      const input: TaskInput = {
         taskId: task.id,
         skill: task.skill,
         input: req.input,
         requester: task.requester,
+        conversation: convId,
       };
       if (task.request.chain) input.root = task.request.chain.root;
       if (task.grantId) input.grantId = task.grantId;
       output = await handler.perform(input);
     }
+    if (isAccepted(output)) return;
+    await this.#report(convId, task, output);
+  }
+
+  async #report(convId: ConversationId, task: TaskRecord, output: TaskOutput): Promise<void> {
+    const p = task.performer;
     for (const artifact of output.artifacts) {
       await this.sendEvent(p, convId, "hail.task.artifact", {
         taskId: task.id,
@@ -1077,7 +1193,9 @@ export class Homeserver {
         lastChunk: true,
       });
     }
-    await this.sendEvent(p, convId, "hail.task.status", status(output.state, output.message));
+    const s: TaskStatus = { taskId: task.id, state: output.state };
+    if (output.message) s.message = output.message;
+    await this.sendEvent(p, convId, "hail.task.status", s as unknown as JsonObject);
   }
 
   async #runAfter(after: After[]): Promise<void> {
@@ -1093,20 +1211,64 @@ export class Homeserver {
     }
   }
 
+  /** Participant servers other than this one, sorted. */
+  #participantServers(conv: Conversation): ServerName[] {
+    const servers = new Set<ServerName>();
+    for (const [p, m] of membersOf(conv))
+      if ((m === "join" || m === "invite") && !this.#isLocal(p)) servers.add(serverNameOf(p));
+    return [...servers].sort();
+  }
+
+  #delivery(server: ServerName, events: HailEvent[]): Delivery {
+    return {
+      server,
+      txnId: newOpaque(this.#now()),
+      transaction: { origin: this.serverName, originTs: this.#now(), events },
+    };
+  }
+
+  /** Inside the lock: hands the events to `deps.deliver`, or leaves them for `#fanOut` after it. */
+  async #enqueue(conv: Conversation, events: HailEvent[]): Promise<After[]> {
+    if (!this.#deliver) return [{ fanOut: conv.id, events }];
+    for (const server of this.#participantServers(conv))
+      await this.#deliver(this.#delivery(server, events));
+    return [];
+  }
+
+  /** Sends one delivery now and returns the receiver's answer. Outbox workers call this. */
+  deliverNow(delivery: Delivery): Promise<TransactionResult> {
+    return this.client.send(delivery.server, delivery.txnId, delivery.transaction);
+  }
+
   /** Sends sequenced events to every participant server, the origin included (spec/06 Section 4). */
   async #fanOut(convId: ConversationId, events: HailEvent[]): Promise<void> {
     const conv = await this.store.conversation(convId);
     if (!conv) return;
-    const servers = new Set<ServerName>();
-    for (const [p, m] of membersOf(conv))
-      if ((m === "join" || m === "invite") && !this.#isLocal(p)) servers.add(serverNameOf(p));
-    for (const server of [...servers].sort()) {
-      const txn: Transaction = { origin: this.serverName, originTs: this.#now(), events };
+    for (const server of this.#participantServers(conv)) {
       try {
-        await this.client.send(server, newOpaque(this.#now()), txn);
+        await this.deliverNow(this.#delivery(server, events));
       } catch (e) {
         this.#failures.push(`${server}: ${(e as Error).message}`);
       }
+    }
+  }
+
+  /** Runs `fn` under the conversation lock: `deps.lock`, or one lock in this process. */
+  #lock<T>(conversation: ConversationId, fn: () => Promise<T>): Promise<T> {
+    return this.#lockDep ? this.#lockDep(conversation, fn) : this.#seq.run(fn);
+  }
+
+  /** Stores the events added since depth `start` and the tasks they touched. */
+  async #save(conv: Conversation, start: number): Promise<void> {
+    const added = conv.events.slice(start);
+    if (added.length === 0) return;
+    await this.store.appendEvents(conv.id, added, start);
+    const touched = new Set<string>();
+    for (const ev of added)
+      if (typeof ev.content.taskId === "string") touched.add(ev.content.taskId);
+    for (const t of touched) {
+      const task = conv.tasks[t];
+      if (task) await this.store.putTask(conv.id, task);
     }
   }
 
@@ -1178,9 +1340,10 @@ export class Homeserver {
     if (owner !== undefined && onBehalf !== owner)
       throw badEvent("onBehalfOf must be the owner of the sender");
     const convId = ev.conversation;
-    const [id, more] = await this.#seq.run(async () => {
+    const [id, more] = await this.#lock(convId, async () => {
       const conv = await this.store.conversation(convId);
       if (!conv) throw notFound();
+      const start = nextDepth(conv);
       const isRequest = ev.type === "hail.task.request";
       const request = isRequest ? (ev.content as unknown as TaskRequest) : undefined;
       if (
@@ -1248,13 +1411,13 @@ export class Homeserver {
       }
       const id = await this.#sequenceInto(conv, ev);
       const stored = conv.events[conv.events.length - 1] as HailEvent;
-      const out: After[] = [{ fanOut: convId, events: [stored] }];
+      const out: After[] = await this.#enqueue(conv, [stored]);
       if (request) {
         const t = conv.tasks[request.taskId];
         if (grant && t) t.grantId = grant.grant.grantId;
         out.push({ runTask: convId, task: request.taskId });
       }
-      await this.store.putConversation(conv);
+      await this.#save(conv, start);
       return [id, out] as const;
     });
     after.push(...more);
@@ -1282,8 +1445,9 @@ export class Homeserver {
     await this.#verifySequenced(ev);
     const id = ev.eventId as EventId;
     const depth = ev.depth as number;
-    return this.#seq.run(async () => {
+    return this.#lock(convId, async () => {
       const conv = (await this.store.conversation(convId)) ?? newConversation(convId);
+      const start = nextDepth(conv);
       if (hasEvent(conv, id) || depth < nextDepth(conv)) return id;
       if (depth > nextDepth(conv)) {
         // Fill the gap from the host before applying (spec/06 Section 4).
@@ -1308,7 +1472,7 @@ export class Homeserver {
       }
       await this.#trackTask(conv, ev);
       conv.events.push(ev);
-      await this.store.putConversation(conv);
+      await this.#save(conv, start);
       return id;
     });
   }
@@ -1344,7 +1508,7 @@ export class Homeserver {
     if (!conv) throw notFound();
     const start = Math.max(this.#historyStart(conv, origin), from);
     const n = Math.min(500, Math.max(1, limit));
-    const events = conv.events.slice(start, start + n);
+    const events = await this.store.events(id, start, n);
     const end = start + events.length;
     return { conversation: id, events, next: end < nextDepth(conv) ? end : null };
   }
@@ -1396,7 +1560,10 @@ export class Homeserver {
     const handler = this.#agents.get(id);
     if (!handler) throw notFound();
     const taskId = newTaskId(this.serverName, this.#now());
-    const out = await handler.perform({ taskId, skill, input: parts as Part[], requester: id });
+    const answer = await handler.perform({ taskId, skill, input: parts as Part[], requester: id });
+    const out: TaskOutput = isAccepted(answer)
+      ? { artifacts: [], state: "TASK_STATE_WORKING" }
+      : answer;
     return {
       task: {
         id: taskId,

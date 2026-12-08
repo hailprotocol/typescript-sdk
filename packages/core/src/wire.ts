@@ -32,6 +32,8 @@ export interface ServerInfo {
   specVersions: string[];
   conversationVersions: string[];
   extensions?: string[];
+  /** Server names grouped with this one for the contact policy `organization`. */
+  organization?: ServerName[];
 }
 
 /** `GET resolve/{handle}`. */

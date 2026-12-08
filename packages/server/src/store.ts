@@ -151,6 +151,22 @@ export function hasEvent(conv: Conversation, id: EventId): boolean {
   return conv.events.some((e) => e.eventId === id);
 }
 
+/** A task waiting in `TASK_STATE_AUTH_REQUIRED` for its owner (spec/07 Section 4, rule 6). */
+export interface ApprovalRecord {
+  taskId: TaskId;
+  conversation: ConversationId;
+  /** When the wait runs out: the request's `deadlineTs`, or 7 days after it started. */
+  untilTs: number;
+}
+
+/** Thrown by `Store.appendEvents` when another writer got to the depth first. */
+export class StoreConflict extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StoreConflict";
+  }
+}
+
 /** Storage used by a homeserver. Every method may be asynchronous. */
 export interface Store {
   principal(id: PrincipalId): Promise<Principal | undefined>;
@@ -162,9 +178,26 @@ export interface Store {
   grant(id: GrantId): Promise<GrantRecord | undefined>;
   grantsForAgent(agent: PrincipalId): Promise<GrantRecord[]>;
   putGrant(g: GrantRecord): Promise<void>;
+  /** A conversation with its events and tasks, or undefined. */
   conversation(id: ConversationId): Promise<Conversation | undefined>;
   conversationIds(): Promise<ConversationId[]>;
-  putConversation(c: Conversation): Promise<void>;
+  /**
+   * Appends sequenced events to a conversation, creating it when `fromDepth`
+   * is 0. `fromDepth` is the depth of the first event. The store MUST refuse
+   * with `StoreConflict` when the conversation does not end just before
+   * `fromDepth`, so that two writers never put two events at one depth.
+   */
+  appendEvents(id: ConversationId, events: HailEvent[], fromDepth: number): Promise<void>;
+  /** Events from depth `from`, at most `limit`, in order. */
+  events(id: ConversationId, from: number, limit: number): Promise<HailEvent[]>;
+  /** Inserts or replaces one task of a conversation. */
+  putTask(conversation: ConversationId, task: TaskRecord): Promise<void>;
+  /** A task waiting for owner approval. */
+  approval(taskId: TaskId): Promise<ApprovalRecord | undefined>;
+  /** Every task waiting for owner approval. */
+  approvals(): Promise<ApprovalRecord[]>;
+  putApproval(a: ApprovalRecord): Promise<void>;
+  deleteApproval(taskId: TaskId): Promise<void>;
   /** Stored answer of a transaction, by origin and `txnId`. */
   transaction(origin: ServerName, txnId: string): Promise<TransactionResult | undefined>;
   putTransaction(origin: ServerName, txnId: string, result: TransactionResult): Promise<void>;
@@ -177,6 +210,7 @@ export class MemoryStore implements Store {
   readonly #grants = new Map<string, GrantRecord>();
   readonly #conversations = new Map<string, Conversation>();
   readonly #transactions = new Map<string, TransactionResult>();
+  readonly #approvals = new Map<string, ApprovalRecord>();
 
   async principal(id: PrincipalId) {
     return copy(this.#principals.get(id));
@@ -214,8 +248,34 @@ export class MemoryStore implements Store {
   async conversationIds() {
     return [...this.#conversations.keys()] as ConversationId[];
   }
-  async putConversation(c: Conversation) {
-    this.#conversations.set(c.id, structuredClone(c));
+  async appendEvents(id: ConversationId, events: HailEvent[], fromDepth: number) {
+    const c = this.#conversations.get(id) ?? (fromDepth === 0 ? newConversation(id) : undefined);
+    if (!c) throw new StoreConflict(`conversation ${id} does not exist`);
+    if (nextDepth(c) !== fromDepth)
+      throw new StoreConflict(`conversation ${id} ends at ${nextDepth(c)}, not ${fromDepth}`);
+    for (const ev of events) c.events.push(structuredClone(ev));
+    this.#conversations.set(id, c);
+  }
+  async events(id: ConversationId, from: number, limit: number) {
+    const c = this.#conversations.get(id);
+    return c ? c.events.slice(from, from + limit).map((e) => structuredClone(e)) : [];
+  }
+  async putTask(conversation: ConversationId, task: TaskRecord) {
+    const c = this.#conversations.get(conversation);
+    if (!c) throw new StoreConflict(`conversation ${conversation} does not exist`);
+    c.tasks[task.id] = structuredClone(task);
+  }
+  async approval(taskId: TaskId) {
+    return copy(this.#approvals.get(taskId));
+  }
+  async approvals() {
+    return [...this.#approvals.values()].map((a) => structuredClone(a));
+  }
+  async putApproval(a: ApprovalRecord) {
+    this.#approvals.set(a.taskId, structuredClone(a));
+  }
+  async deleteApproval(taskId: TaskId) {
+    this.#approvals.delete(taskId);
   }
   async transaction(origin: ServerName, txnId: string) {
     return copy(this.#transactions.get(`${origin} ${txnId}`));

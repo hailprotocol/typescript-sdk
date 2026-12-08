@@ -48,6 +48,19 @@ http.createServer(nodeListener(federationHandler(hs))).listen(8080);
 
 `federationHandler` is a plain `(request: Request) => Promise<Response>`, so it also mounts in Hono, Deno, Bun or a worker. The RFC 9421 `@target-uri` is rebuilt as `https://<Host><original path and query>`; pass `hostOf` when a proxy rewrites the host.
 
+## Embed in a server with a database
+
+A server that runs several processes for one server name plugs its own storage, lock and delivery queue into the same `Homeserver`:
+
+| Seam                          | What the server provides                                                                                                                                                                                                                                                                 |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Store`                       | Principals, knocks, grants, transaction results, approvals, and conversations as an append only log: `appendEvents(id, events, fromDepth)` refuses with `StoreConflict` when the log does not end at `fromDepth`, `events(id, from, limit)` reads a range, `putTask` keeps task records. |
+| `deps.nonces`                 | A `NonceStore` shared by every process (spec/05 Section 3.1).                                                                                                                                                                                                                            |
+| `deps.lock(conversation, fn)` | Runs `fn` while no other writer touches the conversation, for example a row lock in the transaction that `fn` writes in.                                                                                                                                                                 |
+| `deps.deliver(delivery)`      | Called inside the lock for each participant server; put the delivery in an outbox in the same transaction. A worker sends it with `hs.deliverNow(delivery)` and retries with the same `txnId`. Without it, the homeserver sends right away and only records failures.                    |
+| `Agent.perform`               | May return `{ accepted: true }` and answer later with `hs.reportTask(conversation, taskId, output)`; `TaskInput.conversation` names the conversation.                                                                                                                                    |
+| Timer                         | Call `hs.expireApprovals()` now and then: tasks waiting for owner approval end with `TASK_STATE_FAILED` at the request deadline or after 7 days. `hs.declineTask` ends one with `TASK_STATE_REJECTED`.                                                                                   |
+
 ## Develop
 
 ```sh
@@ -67,6 +80,7 @@ Tests run the TypeScript sources directly (`node --conditions=source`). `pnpm bu
 | `packages/signature/test/vectors.test.ts` | Request signature vectors, and each failed check of spec/05 Section 3.1                                                                                                                                                                                                                                                                                                 |
 | `packages/client/test/client.test.ts`     | Non public address ranges, path encoding, discovery order and caching                                                                                                                                                                                                                                                                                                   |
 | `packages/server/test/federation.test.ts` | Two homeservers in memory (`ara.ax`, and `example.com` delegating to `hail.example.com`): knock, grant, approval and a task; broken signature, nonce replay, expired key, wrong `Hail-Destination`, five hops, a loop in `via`, revoked grant, silent drop after a block, 404 under the `owner` policy, more than 30 turns, knock rate, SRV fallback, private addresses |
+| `packages/server/test/embedding.test.ts`  | Draft 3 rules (persons start with `knock`, `organization` in `GET server`, approval decline and expiry, bare A2A callers) and the embedding seams: delivery queued inside the lock and sent later with the same `txnId`, an agent that answers later, append conflicts and ranges in the memory store                                                                   |
 | `interop/test/rust.test.ts`               | This SDK and [rust-sdk](https://github.com/hailprotocol/rust-sdk) over real HTTP: each side knocks on the other, gets a grant and has one task done, and both logs are equal                                                                                                                                                                                            |
 
 To move the pinned specification, check out another commit in `spec/` and run `node scripts/gen-schemas.mjs`.

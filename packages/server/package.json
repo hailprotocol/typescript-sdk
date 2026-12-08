@@ -1,6 +1,6 @@
 {
   "name": "@hailprotocol/server",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Hail Core 1.0 homeserver: access control, conversation hosting, knocks and grants, framework free.",
   "license": "Apache-2.0",
   "type": "module",

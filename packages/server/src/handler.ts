@@ -85,6 +85,9 @@ export function federationHandler(hs: Homeserver, options: HandlerOptions = {}):
         hs.authenticate(method, host, `${path}${url.search}`, request.headers, body);
 
       if (path.startsWith(`${A2A_PREFIX}/`) && method === "POST") {
+        // A request that says it comes from a Hail server must prove it; it
+        // never falls back to a bare caller (spec/10 Section 3.1).
+        if (request.headers.has("hail-origin") || request.headers.has("signature")) await signed();
         const principal = decodeURIComponent(path.slice(A2A_PREFIX.length + 1));
         return json(200, await hs.a2aSend(principal, parseJson(body)));
       }

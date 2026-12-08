@@ -5,7 +5,11 @@
  * handler for the federation API and an in memory network for tests. The
  * Node `http` adapter is in `@hailprotocol/server/node`.
  *
- * Not covered yet: retry queues for failed deliveries, media storage,
+ * An embedding server plugs in its own conversation lock and delivery queue
+ * through `HomeserverDeps.lock` and `HomeserverDeps.deliver`, and agents may
+ * answer later through `Homeserver.reportTask`.
+ *
+ * Not covered yet: a retry queue of its own, media storage,
  * redaction handling, group conversations with more than two servers and
  * the full A2A surface.
  *
