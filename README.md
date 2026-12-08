@@ -4,7 +4,7 @@ TypeScript implementation of [Hail Core 1.0](https://github.com/hailprotocol/spe
 
 The specification is the source of truth. This repository pins it as a git submodule in `spec/`. The tests read the vectors and examples from there, reproduce every test vector byte for byte, and give the same verdict as Ajv for every schema example and every schema block in the documents.
 
-> Status: draft. Hail Core 1.0 is not final, and the API of these packages will change with it. Nothing is published to npm yet.
+> Status: draft. Hail Core 1.0 is not final, and the API of these packages will change with it. The packages are on npm under [`@hailprotocol`](https://www.npmjs.com/org/hailprotocol).
 
 ## Conformance
 
@@ -84,6 +84,20 @@ Tests run the TypeScript sources directly (`node --conditions=source`). `pnpm bu
 | `interop/test/rust.test.ts`               | This SDK and [rust-sdk](https://github.com/hailprotocol/rust-sdk) over real HTTP: each side knocks on the other, gets a grant and has one task done, and both logs are equal                                                                                                                                                                                            |
 
 To move the pinned specification, check out another commit in `spec/` and run `node scripts/gen-schemas.mjs`.
+
+## Release
+
+The four packages share one version and are published together by [`release.yml`](.github/workflows/release.yml) with [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/): GitHub Actions signs in to npm with OIDC, so there is no npm token, and npm attaches a provenance statement to each package.
+
+```sh
+node scripts/release.mjs version 0.2.1   # set the version in every package.json
+git commit -S -am "chore: release 0.2.1"  # through a pull request, like any change to main
+git tag -s v0.2.1 <main commit> && git push origin v0.2.1
+```
+
+The workflow checks that the tag is on `main` and matches every package version, runs the same checks as CI, then publishes `core`, `signature`, `client` and `server` in that order. A version that is already on npm is skipped, so a failed run can be re-run. `node scripts/release.mjs publish --dry-run` shows what would be published.
+
+Each package on npmjs.com names this repository, `release.yml` and the environment `npm` as its trusted publisher, with direct `npm publish` allowed. The `npm` environment only accepts `v*.*.*` tags.
 
 ## License
 

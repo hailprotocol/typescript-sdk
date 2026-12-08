@@ -1,0 +1,58 @@
+name: release
+
+# Push a tag vX.Y.Z on a main commit to publish the four packages to npm.
+# npm trusted publishing (OIDC) authenticates the run, so there is no token.
+# Each package on npmjs.com must name this repository, this file (release.yml)
+# and the environment npm as its trusted publisher.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish
+    runs-on: ubuntu-latest
+    environment: npm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 0
+      - name: The tag is on main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: The tag matches every package version
+        run: node scripts/release.mjs check "$GITHUB_REF_NAME"
+      - run: pnpm install --frozen-lockfile
+      - name: Banned characters
+        run: bash scripts/check-text.sh
+      - name: Banned names
+        run: bash scripts/check-names.sh --history
+      - name: Schemas match the specification
+        run: node scripts/gen-schemas.mjs --check
+      - name: Types
+        run: pnpm typecheck
+      - name: Lint
+        run: pnpm lint
+      - name: Build
+        run: pnpm build
+      - name: Test
+        run: pnpm test
+      - name: Publish core, signature, client and server
+        run: node scripts/release.mjs publish
