@@ -1,0 +1,43 @@
+{
+  "name": "@hailprotocol/signature",
+  "version": "0.1.0",
+  "description": "RFC 9421 HTTP Message Signatures with the Hail Core 1.0 profile.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hailprotocol/typescript-sdk.git",
+    "directory": "packages/signature"
+  },
+  "homepage": "https://hailprotocol.org",
+  "keywords": [
+    "hail",
+    "hailprotocol",
+    "rfc9421",
+    "http-signatures"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "@hailprotocol/core": "workspace:*"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

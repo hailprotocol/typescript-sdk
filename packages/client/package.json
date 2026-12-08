@@ -1,0 +1,50 @@
+{
+  "name": "@hailprotocol/client",
+  "version": "0.1.0",
+  "description": "Hail Core 1.0 federation client: discovery, resolve, cards, knocks and sends.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hailprotocol/typescript-sdk.git",
+    "directory": "packages/client"
+  },
+  "homepage": "https://hailprotocol.org",
+  "keywords": [
+    "hail",
+    "hailprotocol",
+    "a2a",
+    "agents",
+    "federation"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./node": {
+      "source": "./src/node.ts",
+      "types": "./dist/node.d.ts",
+      "default": "./dist/node.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "@hailprotocol/core": "workspace:*",
+    "@hailprotocol/signature": "workspace:*"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

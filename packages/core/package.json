@@ -1,0 +1,45 @@
+{
+  "name": "@hailprotocol/core",
+  "version": "0.1.0",
+  "description": "Hail Core 1.0 identifiers, canonical JSON, events, keys, card signatures, errors and schema checks.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hailprotocol/typescript-sdk.git",
+    "directory": "packages/core"
+  },
+  "homepage": "https://hailprotocol.org",
+  "keywords": [
+    "hail",
+    "hailprotocol",
+    "a2a",
+    "agents",
+    "federation"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "@noble/curves": "2.5.0",
+    "@noble/hashes": "2.5.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
