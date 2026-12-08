@@ -15,6 +15,20 @@ const P = (p) => path.join(root, "packages", p);
 
 const mutants = [
   [
+    "performer-not-member-accepted",
+    "server/src/homeserver.ts",
+    'if (!isJoined(conv, named)) throw badEvent("performer is not a joined member");',
+    "",
+    "server",
+  ],
+  [
+    "performer-dropped-by-redaction",
+    "core/src/event.ts",
+    '"hail.task.request": ["taskId", "skill", "performer"],',
+    '"hail.task.request": ["taskId", "skill"],',
+    "core",
+  ],
+  [
     "jcs-key-order",
     "core/src/jcs.ts",
     "Object.keys(record).sort()",

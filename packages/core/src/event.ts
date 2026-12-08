@@ -45,7 +45,7 @@ export const REDACTION_KEEP: Readonly<Record<string, readonly string[]>> = {
   "hail.conversation.tombstone": ["successor"],
   "hail.member": ["membership", "principal"],
   "hail.message": [],
-  "hail.task.request": ["taskId", "skill"],
+  "hail.task.request": ["taskId", "skill", "performer"],
   "hail.task.status": ["taskId", "state"],
   "hail.task.artifact": ["taskId"],
   "hail.task.cancel": ["taskId"],

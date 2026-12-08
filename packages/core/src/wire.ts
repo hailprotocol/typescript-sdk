@@ -189,6 +189,8 @@ export interface TaskRequest {
   taskId: TaskId;
   skill: SkillId;
   input: Part[];
+  /** Agent asked to do the task (spec/07 Section 5). Required outside `direct` conversations. */
+  performer?: PrincipalId;
   grantId?: GrantId;
   budget?: Budget;
 }

@@ -7,6 +7,7 @@ import {
   fromUtf8,
   HailError,
   type JsonObject,
+  type PrincipalId,
   parseServerName,
   type TaskId,
 } from "@hailprotocol/core";
@@ -223,6 +224,31 @@ describe("negative", () => {
     await ask(4, false);
     assert.equal(await code(ask(5, false)), "HAIL_CHAIN_TOO_DEEP");
     assert.equal(await code(ask(3, true)), "HAIL_CHAIN_TOO_DEEP");
+  });
+
+  it("a task request names a performer the host checks (spec/07 Section 5)", async () => {
+    const w = await world();
+    const { grantId, conv } = await connect(w, "auto", check);
+    const ask = (performer: PrincipalId | null) =>
+      w.ara.requestTask(w.krisaminAgent, conv, SKILL, [{ text: "x" }], {
+        grantId,
+        chain: startChain(w),
+        performer,
+      });
+    assert.equal(await code(ask(w.krisaminAgent)), "HAIL_BAD_EVENT");
+    assert.equal(await code(ask(w.jeamxn)), "HAIL_BAD_EVENT");
+    await ask(w.jeamxnAgent);
+    // Direct: the other member performs.
+    await ask(null);
+    const hosted = await w.example.conversation(conv);
+    const named = (hosted?.events ?? [])
+      .filter((e) => e.type === "hail.task.request")
+      .map((e) => (e.content as { performer?: string }).performer);
+    assert.deepEqual(named, [w.jeamxnAgent, undefined]);
+    const done = (await statuses(w.example, conv)).filter(
+      (s) => s.state === "TASK_STATE_COMPLETED",
+    ).length;
+    assert.equal(done, 2);
   });
 
   it("a revoked grant stops tasks but not messages", async () => {

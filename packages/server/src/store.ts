@@ -119,6 +119,13 @@ export function membersOf(conv: Conversation): Map<PrincipalId, Membership> {
   return out;
 }
 
+/** Kind from `hail.conversation.create`, if it is known. */
+export function kindOf(conv: Conversation): string | undefined {
+  const create = conv.events.find((e) => e.type === "hail.conversation.create");
+  const kind = create?.content.kind;
+  return typeof kind === "string" ? kind : undefined;
+}
+
 /** True when `p` has joined and not left. */
 export function isJoined(conv: Conversation, p: PrincipalId): boolean {
   return membersOf(conv).get(p) === "join";

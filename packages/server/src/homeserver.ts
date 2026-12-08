@@ -101,6 +101,7 @@ import {
   isInvited,
   isJoined,
   type KnockRecord,
+  kindOf,
   membersOf,
   newConversation,
   nextDepth,
@@ -772,7 +773,23 @@ export class Homeserver {
     return this.store.conversation(id);
   }
 
-  /** Performer of a task request: another joined member, a local agent with the skill first. Hail 1.0 has no performer field. */
+  /** The performer of a task request (spec/07 Section 5): the one it names, or in a `direct` conversation the other member. */
+  static #performerOf(conv: Conversation, sender: PrincipalId, req: TaskRequest): PrincipalId {
+    const named = req.performer;
+    if (named !== undefined) {
+      if (!isIdentifier("principalId", named)) throw badEvent("performer is not a principal ID");
+      if (named === sender) throw badEvent("performer must not be the sender");
+      if (!isJoined(conv, named)) throw badEvent("performer is not a joined member");
+      return named;
+    }
+    if (kindOf(conv) !== "direct")
+      throw badEvent("performer is required outside direct conversations");
+    const other = [...membersOf(conv)].find(([p, m]) => p !== sender && m === "join");
+    if (!other) throw badEvent("no other member to perform the task");
+    return other[0];
+  }
+
+  /** Default performer when the requester names none: another joined member, a local agent with the skill first. */
   async #performerFor(
     conv: Conversation,
     sender: PrincipalId,
@@ -791,7 +808,12 @@ export class Homeserver {
     if (ev.type === "hail.task.request") {
       const req = ev.content as unknown as TaskRequest;
       if (!isIdentifier("taskId", req.taskId)) return;
-      const performer = (await this.#performerFor(conv, ev.sender, req.skill)) ?? ev.sender;
+      let performer: PrincipalId;
+      try {
+        performer = Homeserver.#performerOf(conv, ev.sender, req);
+      } catch {
+        performer = ev.sender;
+      }
       const record: TaskRecord = {
         id: req.taskId,
         requester: ev.sender,
@@ -859,6 +881,8 @@ export class Homeserver {
         const joining = ev.type === "hail.member" && ev.content.membership === "join";
         if (!(isJoined(conv, sender) || (joining && isInvited(conv, sender))))
           throw forbidden("not a member");
+        if (ev.type === "hail.task.request")
+          Homeserver.#performerOf(conv, sender, ev.content as unknown as TaskRequest);
         const id = await this.#sequenceInto(conv, ev);
         const stored = conv.events[conv.events.length - 1] as HailEvent;
         await this.store.putConversation(conv);
@@ -892,16 +916,31 @@ export class Homeserver {
     return this.sendEvent(sender, conversation, "hail.message", { parts: [{ text: body }] });
   }
 
-  /** Asks for a task. The task ID is minted here (spec/07 rule 1). */
+  /**
+   * Asks for a task. The task ID is minted here (spec/07 rule 1). `performer` names the agent
+   * asked (spec/07 Section 5); without it another joined member is picked, a local agent with the
+   * skill first. `performer: null` leaves the field out, which only a `direct` conversation accepts.
+   */
   async requestTask(
     sender: PrincipalId,
     conversation: ConversationId,
     skill: SkillId,
     input: Part[],
-    options: { grantId?: GrantId; budget?: Budget; chain?: Chain } = {},
+    options: {
+      grantId?: GrantId;
+      budget?: Budget;
+      chain?: Chain;
+      performer?: PrincipalId | null;
+    } = {},
   ): Promise<{ taskId: TaskId; eventId: EventId }> {
     const taskId = newTaskId(this.serverName, this.#now());
     const req: TaskRequest = { taskId, skill, input };
+    let performer = options.performer;
+    if (performer === undefined) {
+      const conv = await this.store.conversation(conversation);
+      performer = conv ? await this.#performerFor(conv, sender, skill) : undefined;
+    }
+    if (performer) req.performer = performer;
     if (options.grantId) req.grantId = options.grantId;
     if (options.budget) req.budget = options.budget;
     const eventId = await this.sendEvent(
@@ -1111,25 +1150,10 @@ export class Homeserver {
       : this.#receiveSequenced(origin, value);
   }
 
-  /** Schema check with the chain limits left to step 7, so a deep or looping chain answers `HAIL_CHAIN_TOO_DEEP`. */
+  /** Schema check. The schema checks only the shape of `chain`; its limits are step 7 (spec/08). */
   static #checkShape(value: unknown, sequenced: boolean): HailEvent {
-    const shape = { ...(value as Record<string, unknown>) };
-    const chain = shape.chain;
-    delete shape.chain;
-    const issues = checkSchema(sequenced ? "event" : "proposed-event", shape);
+    const issues = checkSchema(sequenced ? "event" : "proposed-event", value);
     if (issues.length > 0) throw badEvent(describeIssues(issues));
-    if (chain !== undefined) {
-      const c = chain as Partial<Chain>;
-      const okShape =
-        typeof chain === "object" &&
-        chain !== null &&
-        Number.isInteger(c.hops) &&
-        isIdentifier("principalId", c.root) &&
-        Array.isArray(c.via) &&
-        c.via.every((v) => isIdentifier("principalId", v)) &&
-        Object.keys(chain).every((k) => k === "hops" || k === "root" || k === "via");
-      if (!okShape) throw badEvent("chain is malformed");
-    }
     return value as HailEvent;
   }
 
@@ -1157,6 +1181,15 @@ export class Homeserver {
     const [id, more] = await this.#seq.run(async () => {
       const conv = await this.store.conversation(convId);
       if (!conv) throw notFound();
+      const isRequest = ev.type === "hail.task.request";
+      const request = isRequest ? (ev.content as unknown as TaskRequest) : undefined;
+      if (
+        isRequest &&
+        (!isIdentifier("taskId", request?.taskId) || !isIdentifier("skillId", request?.skill))
+      )
+        throw badEvent("bad task request");
+      // Step 2, task requests: a performer the host can check (spec/07 Section 5).
+      const performer = request ? Homeserver.#performerOf(conv, sender, request) : undefined;
       // Step 3: block. Look like success, keep nothing.
       for (const m of membersOf(conv).keys()) {
         if (this.#isLocal(m) && m !== sender && (await this.#isBlocked(m, sender, onBehalf))) {
@@ -1166,14 +1199,6 @@ export class Homeserver {
           ] as const;
         }
       }
-      const isRequest = ev.type === "hail.task.request";
-      const request = isRequest ? (ev.content as unknown as TaskRequest) : undefined;
-      if (
-        isRequest &&
-        (!isIdentifier("taskId", request?.taskId) || !isIdentifier("skillId", request?.skill))
-      )
-        throw badEvent("bad task request");
-      const performer = request ? await this.#performerFor(conv, sender, request.skill) : undefined;
       // Step 4: contact policy of the target.
       const target = performer ? await this.store.principal(performer) : undefined;
       if (target && target.contactPolicy === "owner" && target.owner !== onBehalf) throw notFound();
