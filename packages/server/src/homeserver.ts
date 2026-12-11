@@ -109,15 +109,21 @@ import {
   historyVisibility,
   isInvited,
   isJoined,
+  isLiveDirect,
   type KnockRecord,
   kindOf,
+  type MergeRecord,
   membersOf,
+  mergedInto,
   newConversation,
   nextDepth,
   type Principal,
+  pairOf,
   type SkillDef,
   type Store,
+  survivorOrder,
   type TaskRecord,
+  tombstoneOf,
 } from "./store.ts";
 
 /** Number of each check in spec/05 Section 3.1, for error messages. */
@@ -196,6 +202,26 @@ export interface HomeserverDeps {
    * right away and only records failures.
    */
   deliverHandle?: (server: ServerName, update: HandleUpdate) => Promise<void>;
+  /**
+   * Told when a `direct` conversation was merged into `successor` (spec/06
+   * Section 1.1): on the host right after it stored the merge tombstone, and
+   * on a participant right after it stored the tombstone it received. Called
+   * inside `lock` of `merged`, so in the same transaction as the tombstone
+   * when `lock` opens one. Move what the server keeps about `merged` (views,
+   * links, unread marks) to `successor` here. The signed events stay as they
+   * are.
+   */
+  onMerged?: (merged: ConversationId, successor: ConversationId) => Promise<void>;
+}
+
+/** What `Homeserver.mergeDirects` did for one pair. */
+export interface MergeResult {
+  /** The live `direct` conversation of the pair, if there is one. */
+  survivor?: ConversationId;
+  /** Conversations this server tombstoned now. */
+  merged: ConversationId[];
+  /** Conversations this server hosts that wait for a task to end. */
+  waiting: ConversationId[];
 }
 
 /** The lock that `HomeserverDeps.lock` provides. */
@@ -236,7 +262,8 @@ export interface OwnerAnswer {
 
 type After =
   | { fanOut: ConversationId; events: HailEvent[] }
-  | { runTask: ConversationId; task: TaskId };
+  | { runTask: ConversationId; task: TaskId }
+  | { merge: ConversationId };
 
 /** A small FIFO lock: sequencing a conversation must not interleave. */
 class Lock {
@@ -289,6 +316,9 @@ export class Homeserver {
   readonly #deliverHandle:
     | ((server: ServerName, update: HandleUpdate) => Promise<void>)
     | undefined;
+  readonly #onMerged:
+    | ((merged: ConversationId, successor: ConversationId) => Promise<void>)
+    | undefined;
   readonly #agents = new Map<string, Agent>();
   readonly #owners = new Map<string, PrincipalId | undefined>();
   readonly #failures: string[] = [];
@@ -313,6 +343,7 @@ export class Homeserver {
     this.#lockDep = deps.lock;
     this.#deliver = deps.deliver;
     this.#deliverHandle = deps.deliverHandle;
+    this.#onMerged = deps.onMerged;
     this.client = new HailClient({
       key: config.key,
       http: deps.http,
@@ -858,7 +889,7 @@ export class Homeserver {
     if (k.answer) status.answer = k.answer;
     if (k.grantId) status.grantId = k.grantId;
     if (k.grantedScopes) status.grantedScopes = k.grantedScopes;
-    if (k.conversation) status.conversation = k.conversation;
+    if (k.conversation) status.conversation = await this.#followMerges(k.conversation);
     return status;
   }
 
@@ -877,7 +908,12 @@ export class Homeserver {
     return out;
   }
 
-  /** Owner action: answers a knock. An accept makes a grant and invites the sender into a new direct conversation hosted here. */
+  /**
+   * Owner action: answers a knock. An accept makes a grant and puts the sender
+   * in the direct conversation of the pair: the live one when there is one,
+   * whichever side started it, otherwise a new one hosted here (spec/06
+   * Section 1.1, spec/08 Section 3).
+   */
   async answerKnock(
     owner: PrincipalId,
     knockId: Opaque,
@@ -910,7 +946,9 @@ export class Homeserver {
       used: false,
       taskTimes: [],
     });
-    const conversation = await this.#createDirect(agent.id, k.knock.from);
+    const conversation =
+      (await this.#reuseDirect(agent.id, k.knock.from)) ??
+      (await this.#createDirect(agent.id, k.knock.from));
     k.state = "accepted";
     k.answer = answer.kind as KnockAnswer;
     k.grantId = grant.grantId;
@@ -996,6 +1034,140 @@ export class Homeserver {
     return sealOrigin(ev, this.config.key);
   }
 
+  /** The live `direct` conversation of a pair among those hosted or held here: the survivor when there are several. */
+  async #liveDirect(a: PrincipalId, b: PrincipalId): Promise<Conversation | undefined> {
+    const live: Conversation[] = [];
+    for (const id of await this.store.directsOf(a, b)) {
+      const conv = await this.store.conversation(id);
+      if (!conv || !isLiveDirect(conv)) continue;
+      const pair = pairOf(conv);
+      if (!pair || !((pair[0] === a && pair[1] === b) || (pair[0] === b && pair[1] === a)))
+        continue;
+      live.push(conv);
+    }
+    return live.sort(survivorOrder)[0];
+  }
+
+  /** The live direct conversation of the pair, with both of them back in it, or undefined. */
+  async #reuseDirect(agent: PrincipalId, other: PrincipalId): Promise<ConversationId | undefined> {
+    const conv = await this.#liveDirect(agent, other);
+    if (!conv) return undefined;
+    if (serverNameOf(conv.id) === this.serverName) {
+      if (!isJoined(conv, other) && !isInvited(conv, other) && isJoined(conv, agent))
+        await this.sendEvent(agent, conv.id, "hail.member", {
+          membership: "invite",
+          principal: other,
+        });
+    } else if (!isJoined(conv, agent) && isInvited(conv, agent)) {
+      await this.join(agent, conv.id);
+    }
+    return conv.id;
+  }
+
+  /** Follows merge tombstones to the live conversation, at most 8 steps. */
+  async #followMerges(id: ConversationId): Promise<ConversationId> {
+    let cur = id;
+    for (let i = 0; i < 8; i++) {
+      const conv = await this.store.conversation(cur);
+      const next = conv ? mergedInto(conv) : undefined;
+      if (!next) break;
+      cur = next;
+    }
+    return cur;
+  }
+
+  /**
+   * Merges the live `direct` conversations of a pair into one (spec/06
+   * Section 1.1, rules 3 and 4): the host of each one that is not the
+   * survivor posts `hail.conversation.tombstone` with `reason` `merged`. Only
+   * conversations hosted here are tombstoned here; one that still has a
+   * running task waits, and `retryMerges` or the end of that task finishes
+   * it. Servers call this for pairs from before draft 5; new pairs merge on
+   * their own when a second conversation arrives.
+   */
+  async mergeDirects(a: PrincipalId, b: PrincipalId): Promise<MergeResult> {
+    const live: Conversation[] = [];
+    for (const id of await this.store.directsOf(a, b)) {
+      const conv = await this.store.conversation(id);
+      if (!conv || !isLiveDirect(conv)) continue;
+      const pair = pairOf(conv);
+      if (pair && ((pair[0] === a && pair[1] === b) || (pair[0] === b && pair[1] === a)))
+        live.push(conv);
+    }
+    live.sort(survivorOrder);
+    const survivor = live[0];
+    const out: MergeResult = { merged: [], waiting: [] };
+    if (!survivor) return out;
+    out.survivor = survivor.id;
+    const after: After[] = [];
+    for (const loser of live.slice(1)) {
+      if (serverNameOf(loser.id) !== this.serverName) continue;
+      const done = await this.#tombstoneMerged(loser.id, survivor.id, after);
+      (done ? out.merged : out.waiting).push(loser.id);
+    }
+    await this.#runAfter(after);
+    return out;
+  }
+
+  /** Finishes the merges that waited for a task. */
+  async retryMerges(): Promise<MergeResult[]> {
+    const out: MergeResult[] = [];
+    for (const m of await this.store.merges()) {
+      if (m.state !== "waiting") continue;
+      const conv = await this.store.conversation(m.conversation);
+      const pair = conv ? pairOf(conv) : undefined;
+      if (pair) out.push(await this.mergeDirects(pair[0], pair[1]));
+    }
+    return out;
+  }
+
+  /** Checks the pair of a direct conversation after it changed here. */
+  async #mergeCheck(id: ConversationId): Promise<void> {
+    const conv = await this.store.conversation(id);
+    if (!conv || kindOf(conv) !== "direct") return;
+    const pair = pairOf(conv);
+    if (pair) await this.mergeDirects(pair[0], pair[1]);
+  }
+
+  /** Posts the merge tombstone in a hosted conversation, or records that it waits. True when posted. */
+  async #tombstoneMerged(
+    id: ConversationId,
+    successor: ConversationId,
+    after: After[],
+  ): Promise<boolean> {
+    const conv0 = await this.store.conversation(id);
+    const creator = conv0 ? pairOf(conv0)?.[0] : undefined;
+    if (!creator) return false;
+    const ev = await this.#buildEvent(creator, id, "hail.conversation.tombstone", {
+      successor,
+      reason: "merged",
+    });
+    const [posted, more] = await this.#lock(id, async () => {
+      const conv = await this.store.conversation(id);
+      if (!conv) return [false, [] as After[]] as const;
+      if (tombstoneOf(conv)) return [mergedInto(conv) !== undefined, [] as After[]] as const;
+      const record: MergeRecord = {
+        conversation: id,
+        successor,
+        state: "waiting",
+        sinceTs: (await this.store.merge(id))?.sinceTs ?? this.#now(),
+      };
+      if (Object.values(conv.tasks).some((t) => !isTerminal(t.state))) {
+        await this.store.putMerge(record);
+        return [false, [] as After[]] as const;
+      }
+      const start = nextDepth(conv);
+      await this.#sequenceInto(conv, ev);
+      await this.#save(conv, start);
+      await this.store.putMerge({ ...record, state: "done" });
+      const out = await this.#enqueue(conv, conv.events.slice(start));
+      if (this.#onMerged) await this.#onMerged(id, successor);
+      return [true, out] as const;
+    });
+    after.push(...more);
+    return posted;
+  }
+
   async #createDirect(creator: PrincipalId, invitee: PrincipalId): Promise<ConversationId> {
     const id = newConversationId(this.serverName, this.#now());
     const events = [
@@ -1019,6 +1191,7 @@ export class Homeserver {
       await this.#save(conv, 0);
       return this.#enqueue(conv, conv.events);
     });
+    after.push({ merge: id });
     await this.#runAfter(after);
     return id;
   }
@@ -1090,6 +1263,13 @@ export class Homeserver {
   async #sequenceInto(conv: Conversation, ev: HailEvent): Promise<EventId> {
     const sender = ev.sender;
     const depth = nextDepth(conv);
+    const merged = mergedInto(conv);
+    if (merged !== undefined) throw forbidden(`the conversation was merged into ${merged}`);
+    if (ev.type === "hail.conversation.tombstone" && kindOf(conv) === "direct") {
+      if (sender !== pairOf(conv)?.[0])
+        throw forbidden("only the creator tombstones a direct conversation");
+      if (ev.content.successor === conv.id) throw badEvent("a conversation cannot succeed itself");
+    }
     if (ev.type === "hail.conversation.create" && depth !== 0)
       throw forbidden("create is only allowed at depth 0");
     if (
@@ -1119,6 +1299,13 @@ export class Homeserver {
     return sequenced.eventId as EventId;
   }
 
+  /** True when `ev` ended the last running task of a hosted conversation whose merge waits. */
+  async #mergeWaits(conv: Conversation, ev: HailEvent): Promise<boolean> {
+    if (ev.type !== "hail.task.status" && ev.type !== "hail.task.cancel") return false;
+    if (Object.values(conv.tasks).some((t) => !isTerminal(t.state))) return false;
+    return (await this.store.merge(conv.id))?.state === "waiting";
+  }
+
   /** Sends an event as a local principal: sequenced here on this server's conversations, otherwise sent to the host with `PUT send`. */
   async sendEvent(
     sender: PrincipalId,
@@ -1145,6 +1332,7 @@ export class Homeserver {
         const after: After[] = await this.#enqueue(conv, [stored]);
         if (stored.type === "hail.task.request")
           after.push({ runTask: conversation, task: stored.content.taskId as TaskId });
+        if (await this.#mergeWaits(conv, stored)) after.push({ merge: conversation });
         return [id, after] as const;
       });
       await this.#runAfter(after);
@@ -1410,7 +1598,13 @@ export class Homeserver {
   async #runAfter(after: After[]): Promise<void> {
     for (const item of after) {
       if ("fanOut" in item) await this.#fanOut(item.fanOut, item.events);
-      else {
+      else if ("merge" in item) {
+        try {
+          await this.#mergeCheck(item.merge);
+        } catch (e) {
+          this.#failures.push(`merge ${item.merge}: ${(e as Error).message}`);
+        }
+      } else {
         try {
           await this.#runTask(item.runTask, item.task);
         } catch (e) {
@@ -1518,7 +1712,7 @@ export class Homeserver {
     if (!isIdentifier("conversationId", conv)) throw badEvent("conversation is missing");
     return serverNameOf(conv as ConversationId) === this.serverName
       ? this.#receiveProposed(origin, value, after)
-      : this.#receiveSequenced(origin, value);
+      : this.#receiveSequenced(origin, value, after);
   }
 
   /** Schema check. The schema checks only the shape of `chain`; its limits are step 7 (spec/08). */
@@ -1627,6 +1821,7 @@ export class Homeserver {
         out.push({ runTask: convId, task: request.taskId });
       }
       await this.#save(conv, start);
+      if (await this.#mergeWaits(conv, stored)) out.push({ merge: convId });
       return [id, out] as const;
     });
     after.push(...more);
@@ -1647,7 +1842,7 @@ export class Homeserver {
   }
 
   /** A sequenced event from the conversation host for the participant copy. */
-  async #receiveSequenced(origin: ServerName, value: unknown): Promise<EventId> {
+  async #receiveSequenced(origin: ServerName, value: unknown, after: After[]): Promise<EventId> {
     const ev = Homeserver.#checkShape(value, true);
     const convId = ev.conversation;
     if (serverNameOf(convId) !== origin) throw forbidden("only the host sends sequenced events");
@@ -1682,6 +1877,12 @@ export class Homeserver {
       await this.#trackTask(conv, ev);
       conv.events.push(ev);
       await this.#save(conv, start);
+      const successor = mergedInto(conv);
+      if (ev.type === "hail.conversation.tombstone" && successor !== undefined) {
+        if (this.#onMerged) await this.#onMerged(convId, successor);
+      } else if (kindOf(conv) === "direct" && ev.type === "hail.member") {
+        after.push({ merge: convId });
+      }
       return id;
     });
   }

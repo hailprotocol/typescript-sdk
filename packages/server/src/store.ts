@@ -192,6 +192,67 @@ export interface ApprovalRecord {
   untilTs: number;
 }
 
+/** The pair of a `direct` conversation: its creator and the principal it invited (spec/06 Section 1.1). */
+export function pairOf(conv: Conversation): [PrincipalId, PrincipalId] | undefined {
+  const create = conv.events.find((e) => e.type === "hail.conversation.create");
+  if (create?.content.kind !== "direct") return undefined;
+  const creator = create.content.creator;
+  if (typeof creator !== "string") return undefined;
+  const invite = conv.events.find(
+    (e) =>
+      e.type === "hail.member" &&
+      e.content.membership === "invite" &&
+      typeof e.content.principal === "string" &&
+      e.content.principal !== creator,
+  );
+  if (!invite) return undefined;
+  return [creator as PrincipalId, invite.content.principal as PrincipalId];
+}
+
+/** The `hail.conversation.tombstone` of a conversation, if it has one. */
+export function tombstoneOf(conv: Conversation): HailEvent | undefined {
+  return conv.events.find((e) => e.type === "hail.conversation.tombstone");
+}
+
+/** The conversation this one was merged into (spec/06 Section 1.1, rule 4), if it was. */
+export function mergedInto(conv: Conversation): ConversationId | undefined {
+  const t = tombstoneOf(conv);
+  if (t?.content.reason !== "merged" || typeof t.content.successor !== "string") return undefined;
+  return t.content.successor as ConversationId;
+}
+
+/** True for a `direct` conversation without a tombstone. */
+export function isLiveDirect(conv: Conversation): boolean {
+  return kindOf(conv) === "direct" && tombstoneOf(conv) === undefined;
+}
+
+/** `originTs` of `hail.conversation.create`, the first key of the survivor order. */
+export function createdTs(conv: Conversation): number {
+  const create = conv.events.find((e) => e.type === "hail.conversation.create");
+  return create?.originTs ?? Number.MAX_SAFE_INTEGER;
+}
+
+/**
+ * The survivor of two `direct` conversations of one pair: the earlier
+ * `hail.conversation.create`, then the smaller conversation ID as bytes.
+ */
+export function survivorOrder(a: Conversation, b: Conversation): number {
+  const t = createdTs(a) - createdTs(b);
+  if (t !== 0) return t;
+  return Buffer.compare(Buffer.from(a.id, "utf8"), Buffer.from(b.id, "utf8"));
+}
+
+/**
+ * A merge this server hosts the losing side of. `waiting` while a task in
+ * `conversation` has not ended; `done` once the tombstone is stored.
+ */
+export interface MergeRecord {
+  conversation: ConversationId;
+  successor: ConversationId;
+  state: "waiting" | "done";
+  sinceTs: number;
+}
+
 /** Thrown by `Store.appendEvents` when another writer got to the depth first. */
 export class StoreConflict extends Error {
   constructor(message: string) {
@@ -235,6 +296,17 @@ export interface Store {
   conversation(id: ConversationId): Promise<Conversation | undefined>;
   conversationIds(): Promise<ConversationId[]>;
   /**
+   * Every `direct` conversation, hosted or held, whose pair is `a` and `b` in
+   * either order, live or not. The homeserver reads each and checks it, so a
+   * store may return more than that but never less (spec/06 Section 1.1).
+   */
+  directsOf(a: PrincipalId, b: PrincipalId): Promise<ConversationId[]>;
+  /** The merge record of a hosted conversation that loses a merge. */
+  merge(conversation: ConversationId): Promise<MergeRecord | undefined>;
+  /** Every merge record, for `Homeserver.retryMerges`. */
+  merges(): Promise<MergeRecord[]>;
+  putMerge(m: MergeRecord): Promise<void>;
+  /**
    * Appends sequenced events to a conversation, creating it when `fromDepth`
    * is 0. `fromDepth` is the depth of the first event. The store MUST refuse
    * with `StoreConflict` when the conversation does not end just before
@@ -266,6 +338,7 @@ export class MemoryStore implements Store {
   readonly #approvals = new Map<string, ApprovalRecord>();
   readonly #moved = new Map<string, MovedHandle>();
   readonly #peers = new Map<string, PeerHandle>();
+  readonly #merges = new Map<string, MergeRecord>();
 
   async principal(id: PrincipalId) {
     return copy(this.#principals.get(id));
@@ -339,6 +412,24 @@ export class MemoryStore implements Store {
   }
   async conversationIds() {
     return [...this.#conversations.keys()] as ConversationId[];
+  }
+  async directsOf(a: PrincipalId, b: PrincipalId) {
+    const out: ConversationId[] = [];
+    for (const c of this.#conversations.values()) {
+      const pair = pairOf(c);
+      if (pair && ((pair[0] === a && pair[1] === b) || (pair[0] === b && pair[1] === a)))
+        out.push(c.id);
+    }
+    return out;
+  }
+  async merge(conversation: ConversationId) {
+    return copy(this.#merges.get(conversation));
+  }
+  async merges() {
+    return [...this.#merges.values()].map((m) => structuredClone(m));
+  }
+  async putMerge(m: MergeRecord) {
+    this.#merges.set(m.conversation, structuredClone(m));
   }
   async appendEvents(id: ConversationId, events: HailEvent[], fromDepth: number) {
     const c = this.#conversations.get(id) ?? (fromDepth === 0 ? newConversation(id) : undefined);

@@ -386,6 +386,55 @@ const mutants = [
     "      handleChangedTs: 0,\n      principalId: p.id,",
     "server",
   ],
+  [
+    "pair-knock-makes-new",
+    "server/src/homeserver.ts",
+    "(await this.#reuseDirect(agent.id, k.knock.from)) ??",
+    "",
+    "server",
+  ],
+  [
+    "pair-merged-takes-events",
+    "server/src/homeserver.ts",
+    "if (merged !== undefined) throw forbidden(",
+    "",
+    "server",
+  ],
+  [
+    "pair-tombstone-anyone",
+    "server/src/homeserver.ts",
+    "if (sender !== pairOf(conv)?.[0])",
+    "if (sender === undefined)",
+    "server",
+  ],
+  [
+    "pair-survivor-later",
+    "server/src/homeserver.ts",
+    "    live.sort(survivorOrder);\n",
+    "    live.sort(survivorOrder).reverse();\n",
+    "server",
+  ],
+  [
+    "pair-merge-ignores-task",
+    "server/src/homeserver.ts",
+    "if (Object.values(conv.tasks).some((t) => !isTerminal(t.state))) {\n        await this.store.putMerge(record);",
+    "if (Object.values(conv.tasks).length < 0) {\n        await this.store.putMerge(record);",
+    "server",
+  ],
+  [
+    "pair-knock-status-old",
+    "server/src/homeserver.ts",
+    "status.conversation = await this.#followMerges(k.conversation);",
+    "status.conversation = k.conversation;",
+    "server",
+  ],
+  [
+    "pair-participant-not-told",
+    "server/src/homeserver.ts",
+    "if (this.#onMerged) await this.#onMerged(convId, successor);",
+    "",
+    "server",
+  ],
 ];
 
 const only = process.argv[2];
