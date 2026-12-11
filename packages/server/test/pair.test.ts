@@ -13,11 +13,22 @@ import {
   parseServerName,
   type Scope,
 } from "@hailprotocol/core";
-import { MemoryStore, mergedInto } from "../src/index.ts";
+import { type Agent, MemoryStore, mergedInto, type TaskInput } from "../src/index.ts";
 import { connect, SKILL, statuses, type World, world } from "./world.ts";
 
 const check = (cond: unknown, msg: string) => assert.ok(cond, msg);
 const NOTES = "skill:notes.read" as Scope;
+
+class Notes implements Agent {
+  perform(task: TaskInput) {
+    return {
+      artifacts: [
+        { artifactId: "n-1", name: "Notes", parts: [{ text: `Notes for ${task.requester}` }] },
+      ],
+      state: "TASK_STATE_COMPLETED" as const,
+    };
+  }
+}
 
 async function code(p: Promise<unknown>): Promise<string> {
   try {
@@ -214,5 +225,40 @@ describe("one direct conversation per pair", () => {
       ),
       "HAIL_FORBIDDEN",
     );
+  });
+
+  it("a performer that does not host the conversation checks the grant and runs the task", async () => {
+    const w = await world();
+    const first = await connect(w, "auto", check);
+    w.ara.setAgent(w.krisaminAgent, new Notes());
+    const back = await knockBack(w);
+    assert.equal(back.conv, first.conv);
+    assert.ok(first.conv.endsWith(":example.com"), "example.com hosts, ara.ax performs");
+    const ok = await w.example.requestTask(
+      w.jeamxnAgent,
+      first.conv,
+      "notes.read" as never,
+      [{ text: "Monday" }],
+      { grantId: back.grantId },
+    );
+    const done = (await statuses(w.example, first.conv)).filter((s) => s.taskId === ok.taskId);
+    assert.deepEqual(
+      done.map((s) => s.state),
+      ["TASK_STATE_WORKING", "TASK_STATE_COMPLETED"],
+    );
+    const art = (await w.example.conversation(first.conv))?.events.findLast(
+      (e) => e.type === "hail.task.artifact",
+    );
+    assert.equal(art?.sender, w.krisaminAgent);
+
+    const no = await w.example.requestTask(w.jeamxnAgent, first.conv, "files.delete" as never, [
+      { text: "all" },
+    ]);
+    const rejected = (await statuses(w.example, first.conv)).filter((s) => s.taskId === no.taskId);
+    assert.deepEqual(
+      rejected.map((s) => s.state),
+      ["TASK_STATE_REJECTED"],
+    );
+    assert.match(JSON.stringify(rejected[0]?.message), /HAIL_GRANT_REQUIRED/);
   });
 });

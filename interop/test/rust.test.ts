@@ -285,13 +285,18 @@ describe("TypeScript and Rust homeservers", () => {
       grantId: accepted.grantId,
     });
 
-    const host = await rust<HailEvent[]>("events", { conversation: conv2 });
+    // The task runs on the TypeScript side; its result reaches the Rust host after a moment.
+    let host: HailEvent[] = [];
+    for (let i = 0; i < 100; i++) {
+      host = await rust<HailEvent[]>("events", { conversation: conv2 });
+      if (host.filter((e) => e.type === "hail.task.artifact").length >= 2) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
     assert.deepEqual(states(host).slice(-2), ["TASK_STATE_WORKING", "TASK_STATE_COMPLETED"]);
-    const rustCopy = host;
     const tsCopy = (await ara.conversation(conv2))?.events ?? [];
     assert.deepEqual(tsCopy, host, "the TypeScript copy is byte for byte the Rust host log");
     assert.match(
-      JSON.stringify(rustCopy.find((e) => e.type === "hail.task.artifact")?.content),
+      JSON.stringify(host.findLast((e) => e.type === "hail.task.artifact")?.content),
       /Summary of: notes of Monday/,
     );
     assert.deepEqual(ara.deliveryFailures(), []);

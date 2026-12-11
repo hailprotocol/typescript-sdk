@@ -263,7 +263,8 @@ export interface OwnerAnswer {
 type After =
   | { fanOut: ConversationId; events: HailEvent[] }
   | { runTask: ConversationId; task: TaskId }
-  | { merge: ConversationId };
+  | { merge: ConversationId }
+  | { performHere: ConversationId; task: TaskId };
 
 /** A small FIFO lock: sequencing a conversation must not interleave. */
 class Lock {
@@ -1508,6 +1509,57 @@ export class Homeserver {
     await this.#report(conversation, task, output);
   }
 
+  /**
+   * A task for a local agent asked in a conversation hosted elsewhere: this
+   * server is the performer's homeserver, so it runs access control here
+   * (spec/07 Section 1, rule 2). A request that fails it ends with
+   * `TASK_STATE_REJECTED`; a blocked sender gets nothing.
+   */
+  async #performHere(convId: ConversationId, taskId: TaskId): Promise<void> {
+    const conv = await this.store.conversation(convId);
+    const task = conv?.tasks[taskId];
+    if (!conv || !task || isTerminal(task.state)) return;
+    const ev = task.request;
+    const req = ev.content as unknown as TaskRequest;
+    const sender = ev.sender;
+    const onBehalf = ev.onBehalfOf;
+    const performer = task.performer;
+    if (await this.#isBlocked(performer, sender, onBehalf)) return;
+    const reject = async (code: string, message: string) => {
+      const s: TaskStatus = {
+        taskId,
+        state: "TASK_STATE_REJECTED",
+        message: [text(`${code}: ${message}`)],
+      };
+      await this.sendEvent(performer, convId, "hail.task.status", s as unknown as JsonObject);
+    };
+    const target = await this.store.principal(performer);
+    if (target && target.contactPolicy === "owner" && target.owner !== onBehalf)
+      return reject("HAIL_NOT_FOUND", "no such agent");
+    const isPublic =
+      target !== undefined &&
+      target.contactPolicy === "open" &&
+      target.publicSkills.includes(req.skill);
+    const grant = await this.#findGrant(performer, sender, onBehalf, req.skill, req.grantId);
+    if (!grant && !isPublic)
+      return reject("HAIL_GRANT_REQUIRED", `No grant covers skill:${req.skill}`);
+    if (ev.chain) {
+      const problem = chainProblem(ev.chain);
+      if (problem) return reject("HAIL_CHAIN_TOO_DEEP", problem.message);
+    }
+    if (grant) {
+      await this.#lock(convId, async () => {
+        const c = await this.store.conversation(convId);
+        const t2 = c?.tasks[taskId];
+        if (t2) {
+          t2.grantId = grant.grant.grantId;
+          await this.store.putTask(convId, t2);
+        }
+      });
+    }
+    await this.#runTask(convId, taskId);
+  }
+
   async #runTask(convId: ConversationId, taskId: TaskId): Promise<void> {
     const task = (await this.store.conversation(convId))?.tasks[taskId];
     if (!task) throw notFound();
@@ -1598,7 +1650,13 @@ export class Homeserver {
   async #runAfter(after: After[]): Promise<void> {
     for (const item of after) {
       if ("fanOut" in item) await this.#fanOut(item.fanOut, item.events);
-      else if ("merge" in item) {
+      else if ("performHere" in item) {
+        try {
+          await this.#performHere(item.performHere, item.task);
+        } catch (e) {
+          this.#failures.push(`task ${item.task}: ${(e as Error).message}`);
+        }
+      } else if ("merge" in item) {
         try {
           await this.#mergeCheck(item.merge);
         } catch (e) {
@@ -1883,6 +1941,12 @@ export class Homeserver {
       } else if (kindOf(conv) === "direct" && ev.type === "hail.member") {
         after.push({ merge: convId });
       }
+      const task =
+        ev.type === "hail.task.request"
+          ? conv.tasks[(ev.content as unknown as TaskRequest).taskId]
+          : undefined;
+      if (task && this.#isLocal(task.performer) && !this.#isLocal(task.requester))
+        after.push({ performHere: convId, task: task.id });
       return id;
     });
   }

@@ -435,6 +435,20 @@ const mutants = [
     "",
     "server",
   ],
+  [
+    "pair-participant-skips-grant",
+    "server/src/homeserver.ts",
+    "    if (!grant && !isPublic)\n      return reject(",
+    "    if (false)\n      return reject(",
+    "server",
+  ],
+  [
+    "pair-participant-never-runs",
+    "server/src/homeserver.ts",
+    "        after.push({ performHere: convId, task: task.id });",
+    "        void task;",
+    "server",
+  ],
 ];
 
 const only = process.argv[2];
