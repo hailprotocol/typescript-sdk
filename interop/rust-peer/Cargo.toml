@@ -11,9 +11,9 @@ description = "A homeserver built on hailprotocol/rust-sdk for the cross impleme
 
 [dependencies]
 # Pinned to a commit so the cross test is reproducible; move it with the SDK.
-hailprotocol-core = { git = "https://github.com/hailprotocol/rust-sdk", rev = "6b3900b9c9ec6aac11f6188f8f426d00a52e3da9" }
-hailprotocol-client = { git = "https://github.com/hailprotocol/rust-sdk", rev = "6b3900b9c9ec6aac11f6188f8f426d00a52e3da9", default-features = false }
-hailprotocol-server = { git = "https://github.com/hailprotocol/rust-sdk", rev = "6b3900b9c9ec6aac11f6188f8f426d00a52e3da9" }
+hailprotocol-core = { git = "https://github.com/hailprotocol/rust-sdk", rev = "57c1ba40ae5b44a12adec07783da3a21e983ead7" }
+hailprotocol-client = { git = "https://github.com/hailprotocol/rust-sdk", rev = "57c1ba40ae5b44a12adec07783da3a21e983ead7", default-features = false }
+hailprotocol-server = { git = "https://github.com/hailprotocol/rust-sdk", rev = "57c1ba40ae5b44a12adec07783da3a21e983ead7" }
 async-trait = "0.1"
 axum = "0.8"
 reqwest = { version = "0.13", default-features = false }
