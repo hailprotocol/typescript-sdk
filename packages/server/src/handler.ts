@@ -110,6 +110,11 @@ export function federationHandler(hs: Homeserver, options: HandlerOptions = {}):
           const origin = request.headers.has("signature") ? await signed() : undefined;
           return json(200, await hs.answerCard(segs[1] as string, origin));
         }
+        case "POST principals/handle":
+          return json(
+            200,
+            await hs.receiveHandleUpdate(await signed(), segs[1] as string, parseJson(body)),
+          );
         case "POST knock":
           if (segs.length !== 1) break;
           return json(202, await hs.receiveKnock(await signed(), parseJson(body)));

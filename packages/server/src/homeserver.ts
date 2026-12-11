@@ -41,7 +41,9 @@ import {
   type GrantId,
   HailError,
   type HailEvent,
+  type HailParams,
   type Handle,
+  type HandleUpdate,
   hailError,
   isIdentifier,
   isTerminal,
@@ -102,6 +104,7 @@ import {
   type BlockTarget,
   type Conversation,
   type GrantRecord,
+  type HandleRename,
   hasEvent,
   historyVisibility,
   isInvited,
@@ -184,6 +187,15 @@ export interface HomeserverDeps {
    * after the lock and only records failures.
    */
   deliver?: (delivery: Delivery) => Promise<void>;
+  /**
+   * Hands over one handle update for another server (spec/09 Section 6).
+   * Called right after `Store.renameHandle`, once per server that holds the
+   * principal; put it in the outbox in the same transaction as the rename and
+   * return without waiting for the network. A worker later calls
+   * `Homeserver.deliverHandleNow` and retries. Default: the homeserver sends
+   * right away and only records failures.
+   */
+  deliverHandle?: (server: ServerName, update: HandleUpdate) => Promise<void>;
 }
 
 /** The lock that `HomeserverDeps.lock` provides. */
@@ -199,6 +211,12 @@ export interface Delivery {
   txnId: Opaque;
   transaction: Transaction;
 }
+
+/** How long an old handle stays reserved after a rename (spec/02 Section 3). */
+export const MOVED_HANDLE_MS = 90 * 24 * 60 * 60 * 1000;
+
+/** How far ahead of this clock a handle update may be (spec/09 Section 6). */
+export const HANDLE_CLOCK_SKEW_MS = 60 * 1000;
 
 /** How long a task waits for owner approval when the request sets no deadline (spec/07 Section 4, rule 6). */
 export const APPROVAL_WAIT_MS = 7 * 24 * 60 * 60 * 1000;
@@ -268,6 +286,9 @@ export class Homeserver {
   readonly #seq = new Lock();
   readonly #lockDep: ConversationLock | undefined;
   readonly #deliver: ((delivery: Delivery) => Promise<void>) | undefined;
+  readonly #deliverHandle:
+    | ((server: ServerName, update: HandleUpdate) => Promise<void>)
+    | undefined;
   readonly #agents = new Map<string, Agent>();
   readonly #owners = new Map<string, PrincipalId | undefined>();
   readonly #failures: string[] = [];
@@ -291,6 +312,7 @@ export class Homeserver {
     this.#nonces = deps.nonces ?? new MemoryNonceStore();
     this.#lockDep = deps.lock;
     this.#deliver = deps.deliver;
+    this.#deliverHandle = deps.deliverHandle;
     this.client = new HailClient({
       key: config.key,
       http: deps.http,
@@ -388,10 +410,14 @@ export class Homeserver {
     owner: PrincipalId | undefined,
     name: string,
   ): Promise<PrincipalId> {
+    const handle = makeHandle(localpart, this.serverName);
+    if (!(await this.#handleFree(handle, undefined)))
+      throw hailError("HAIL_BAD_REQUEST", `${handle} is taken or reserved`);
     const id = newPrincipalId(this.serverName, this.#now());
     const p: Principal = {
       id,
-      handle: makeHandle(localpart, this.serverName),
+      handle,
+      handleChangedTs: this.#now(),
       kind,
       name,
       contactPolicy: kind === "agent" ? "owner" : "knock",
@@ -423,6 +449,177 @@ export class Homeserver {
       p.skills = skills;
     });
     return id;
+  }
+
+  /** True when no principal but `self` has `handle` or holds its reservation. */
+  async #handleFree(handle: Handle, self: PrincipalId | undefined): Promise<boolean> {
+    const holder = await this.store.principalByHandle(handle);
+    if (holder && holder.id !== self) return false;
+    const moved = await this.store.movedHandle(handle);
+    return !moved || moved.principal === self || moved.untilTs <= this.#now();
+  }
+
+  /**
+   * Renames a local principal (spec/02 Section 3): the old handle is reserved
+   * for 90 days and every server that holds the principal gets a signed
+   * handle update (spec/09 Section 6). Renaming an owner does not rename its
+   * agents; rename each of them with its own call. Returns the update.
+   */
+  async renameHandle(principal: PrincipalId, localpart: string): Promise<HandleUpdate> {
+    const p = await this.store.principal(principal);
+    if (!p) throw notFound();
+    const handle = makeHandle(localpart, this.serverName);
+    if (handle === p.handle) throw hailError("HAIL_BAD_REQUEST", "the handle is the same");
+    if (!(await this.#handleFree(handle, p.id)))
+      throw hailError("HAIL_BAD_REQUEST", `${handle} is taken or reserved`);
+    const now = this.#now();
+    const rename: HandleRename = {
+      principal: p.id,
+      handle,
+      previousHandle: p.handle,
+      changedTs: Math.max(now, p.handleChangedTs + 1),
+      movedUntilTs: now + MOVED_HANDLE_MS,
+    };
+    await this.store.renameHandle(rename);
+    this.client.forget(rename.previousHandle);
+    const update: HandleUpdate = {
+      principalId: p.id,
+      handle,
+      previousHandle: rename.previousHandle,
+      changedTs: rename.changedTs,
+    };
+    for (const server of await this.peersOf(p.id)) {
+      if (this.#deliverHandle) await this.#deliverHandle(server, update);
+      else {
+        try {
+          await this.deliverHandleNow(server, update);
+        } catch (e) {
+          this.#failures.push(`${server}: ${(e as Error).message}`);
+        }
+      }
+    }
+    return update;
+  }
+
+  /** Sends one handle update now. Outbox workers call this. */
+  deliverHandleNow(server: ServerName, update: HandleUpdate): Promise<void> {
+    return this.client.handleUpdate(server, update);
+  }
+
+  /**
+   * Other servers that hold `principal` by this server's records, sorted: the
+   * other side of its grants and knocks, the servers it reached out to, and
+   * the servers with a member in a conversation it is a member of.
+   */
+  async peersOf(principal: PrincipalId): Promise<ServerName[]> {
+    const servers = new Set<ServerName>();
+    const add = (id: PrincipalId | undefined) => {
+      if (id !== undefined && !this.#isLocal(id)) servers.add(serverNameOf(id));
+    };
+    for (const { grant } of await this.store.grantsOf(principal)) {
+      add(grant.issuer);
+      add(grant.grantee);
+      add(grant.agent);
+    }
+    for (const { knock } of await this.store.knocks()) {
+      if (knock.from === principal || knock.to === principal || knock.onBehalfOf === principal) {
+        add(knock.from);
+        add(knock.to);
+        add(knock.onBehalfOf);
+      }
+    }
+    for (const s of (await this.store.principal(principal))?.contacted ?? [])
+      if (s !== this.serverName) servers.add(s);
+    for (const id of await this.store.conversationIds()) {
+      const conv = await this.store.conversation(id);
+      if (!conv || !membersOf(conv).has(principal)) continue;
+      if (serverNameOf(id) !== this.serverName) servers.add(serverNameOf(id));
+      for (const member of membersOf(conv).keys()) add(member);
+    }
+    return [...servers].sort();
+  }
+
+  /** True when this server keeps anything about a principal of another server. */
+  async #holds(principal: PrincipalId): Promise<boolean> {
+    if (await this.store.peerHandle(principal)) return true;
+    if ((await this.store.grantsOf(principal)).length > 0) return true;
+    for (const { knock } of await this.store.knocks())
+      if (knock.from === principal || knock.to === principal || knock.onBehalfOf === principal)
+        return true;
+    for (const id of await this.store.conversationIds()) {
+      const conv = await this.store.conversation(id);
+      if (conv && membersOf(conv).has(principal)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Keeps `handle` for a principal of another server when it is newer than
+   * the one kept (spec/02 Section 3, rule 8). Returns true when it changed.
+   */
+  async #learnHandle(principal: PrincipalId, handle: Handle, changedTs: number): Promise<boolean> {
+    if (this.#isLocal(principal) || serverNameOf(handle) !== serverNameOf(principal)) return false;
+    const kept = await this.store.peerHandle(principal);
+    if (kept && (kept.changedTs >= changedTs || kept.handle === handle)) return false;
+    await this.store.putPeerHandle({ principal, handle, changedTs });
+    this.client.forgetPrincipal(principal);
+    return true;
+  }
+
+  /** The handle shown for a principal: its own for a local one, the kept one for a remote one. */
+  async handleOf(principal: PrincipalId): Promise<Handle | undefined> {
+    if (this.#isLocal(principal)) return (await this.store.principal(principal))?.handle;
+    return (await this.store.peerHandle(principal))?.handle;
+  }
+
+  /**
+   * Fetches the signed card of a principal of another server and catches up
+   * its handle (spec/02 Section 3, rule 8).
+   */
+  async peerCard(principal: PrincipalId): Promise<{ card: AgentCard; params: HailParams }> {
+    const answer = await this.client.card(principal);
+    await this.#learnHandle(principal, answer.params.handle, this.#now());
+    return answer;
+  }
+
+  /**
+   * Resolves a handle of another server and catches up the handle kept for
+   * the principal it names (spec/02 Section 3, rule 8).
+   */
+  async resolveHandle(handle: Handle): Promise<Resolve> {
+    const answer = await this.client.resolve(handle);
+    await this.#learnHandle(answer.principalId, answer.handle, this.#now());
+    return answer;
+  }
+
+  /** `POST principals/{id}/handle` from an authenticated origin (spec/09 Section 6). */
+  async receiveHandleUpdate(
+    origin: ServerName,
+    principal: string,
+    body: unknown,
+  ): Promise<Record<string, never>> {
+    const issues = checkSchema("handle-update", body);
+    if (issues.length > 0) throw hailError("HAIL_BAD_REQUEST", describeIssues(issues));
+    const update = body as HandleUpdate;
+    if (update.principalId !== principal)
+      throw hailError("HAIL_BAD_REQUEST", "principalId does not match the path");
+    const server = serverNameOf(update.principalId);
+    if (server !== origin) throw forbidden("the principal is not on the origin server");
+    if (
+      serverNameOf(update.handle) !== server ||
+      serverNameOf(update.previousHandle) !== server ||
+      update.handle === update.previousHandle
+    ) {
+      throw hailError(
+        "HAIL_BAD_REQUEST",
+        "handles must be two different handles of the principal's server",
+      );
+    }
+    if (update.changedTs > this.#now() + HANDLE_CLOCK_SKEW_MS)
+      throw hailError("HAIL_BAD_REQUEST", "changedTs is in the future");
+    if (await this.#holds(update.principalId))
+      await this.#learnHandle(update.principalId, update.handle, update.changedTs);
+    return {};
   }
 
   /** Registers the code that performs tasks for a local agent. */
@@ -519,6 +716,7 @@ export class Homeserver {
     if (this.#isLocal(p)) return (await this.store.principal(p))?.owner;
     if (this.#owners.has(p)) return this.#owners.get(p);
     const { params } = await this.client.card(p);
+    await this.#learnHandle(p, params.handle, this.#now());
     const owner = params.kind === "agent" ? params.owner : undefined;
     this.#owners.set(p, owner);
     return owner;
@@ -530,7 +728,16 @@ export class Homeserver {
   async answerResolve(handle: string, origin: ServerName): Promise<Resolve> {
     if (!isIdentifier("handle", handle)) throw notFound();
     const p = await this.store.principalByHandle(handle as Handle);
-    if (!p || !this.#visibleTo(p, origin)) throw notFound();
+    if (!p) {
+      const moved = await this.store.movedHandle(handle as Handle);
+      if (!moved || moved.untilTs <= this.#now()) throw notFound();
+      const now = await this.store.principal(moved.principal);
+      if (!now || !this.#visibleTo(now, origin)) throw notFound();
+      throw new HailError("HAIL_HANDLE_MOVED", `${handle} is now ${now.handle}`, {
+        handle: now.handle,
+      });
+    }
+    if (!this.#visibleTo(p, origin)) throw notFound();
     return {
       handle: p.handle,
       principalId: p.id,

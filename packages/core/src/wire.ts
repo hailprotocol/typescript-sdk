@@ -44,6 +44,14 @@ export interface Resolve {
   cardUrl: string;
 }
 
+/** `POST principals/{principalId}/handle` (spec/09 Section 6). */
+export interface HandleUpdate {
+  principalId: PrincipalId;
+  handle: Handle;
+  previousHandle: Handle;
+  changedTs: number;
+}
+
 /** `POST knock`. */
 export interface Knock {
   from: PrincipalId;

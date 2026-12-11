@@ -11,6 +11,8 @@ import {
   HailError,
   type HailParams,
   type Handle,
+  type HandleUpdate,
+  isIdentifier,
   isObject,
   type Knock,
   type KnockStatus,
@@ -179,13 +181,36 @@ export class HailClient {
     this.#keys.delete(server);
   }
 
-  /** `GET resolve/{handle}`, cached for at most an hour. */
+  /**
+   * `GET resolve/{handle}`, cached for at most an hour. A moved handle throws
+   * `HAIL_HANDLE_MOVED` with the new handle in `HailError.handle`; a new
+   * handle on another server is treated as `HAIL_NOT_FOUND` (spec/04
+   * Section 2). Errors are never cached.
+   */
   async resolve(handle: Handle): Promise<Resolve> {
     const now = this.#clock.nowMs();
     const hit = this.#resolved.get(handle);
     if (hit && now < hit.until) return hit.answer;
+    this.#resolved.delete(handle);
     const server = serverNameOf(handle);
-    const answer = await this.#call<Resolve>(server, "GET", `resolve/${encodePath(handle)}`);
+    let answer: Resolve;
+    try {
+      answer = await this.#call<Resolve>(server, "GET", `resolve/${encodePath(handle)}`);
+    } catch (e) {
+      if (
+        e instanceof HailError &&
+        e.code === "HAIL_HANDLE_MOVED" &&
+        !(
+          typeof e.handle === "string" &&
+          isIdentifier("handle", e.handle) &&
+          serverNameOf(e.handle as Handle) === server &&
+          e.handle !== handle
+        )
+      ) {
+        throw new HailError("HAIL_NOT_FOUND", "Not found", { status: 404 });
+      }
+      throw e;
+    }
     if (
       answer.handle !== handle ||
       typeof answer.principalId !== "string" ||
@@ -195,6 +220,22 @@ export class HailClient {
     }
     this.#resolved.set(handle, { answer, until: now + RESOLVE_CACHE_MS });
     return answer;
+  }
+
+  /** Drops the cached `resolve` answer of `handle`. */
+  forget(handle: Handle): void {
+    this.#resolved.delete(handle);
+  }
+
+  /** Drops every cached `resolve` answer that names `principal`. */
+  forgetPrincipal(principal: PrincipalId): void {
+    for (const [handle, hit] of this.#resolved)
+      if (hit.answer.principalId === principal) this.#resolved.delete(handle);
+  }
+
+  /** `POST principals/{id}/handle` on the server of `principal` peers (spec/09 Section 6). */
+  async handleUpdate(server: ServerName, update: HandleUpdate): Promise<void> {
+    await this.#call(server, "POST", `principals/${encodePath(update.principalId)}/handle`, update);
   }
 
   /** `GET principals/{id}/card`, signed, checked against the server key. */

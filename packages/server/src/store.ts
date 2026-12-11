@@ -36,10 +36,15 @@ export interface SkillDef {
 /** What a block covers. */
 export type BlockTarget = { principal: PrincipalId } | { server: ServerName };
 
-/** A local principal. */
+/**
+ * A local principal. `handle` and `handleChangedTs` change only through
+ * `Store.renameHandle`; `Store.putPrincipal` keeps the stored ones.
+ */
 export interface Principal {
   id: PrincipalId;
   handle: Handle;
+  /** When `handle` was given, as `changedTs` of the handle update (spec/09 Section 6). */
+  handleChangedTs: number;
   kind: PrincipalKind;
   /** Owner, for agents. */
   owner?: PrincipalId;
@@ -51,6 +56,34 @@ export interface Principal {
   blocks: BlockTarget[];
   /** Servers this principal reached out to; they may see it even under `owner`. */
   contacted: ServerName[];
+}
+
+/** An old handle, reserved for 90 days after a rename (spec/02 Section 3). */
+export interface MovedHandle {
+  handle: Handle;
+  principal: PrincipalId;
+  /** End of the reservation. */
+  untilTs: number;
+}
+
+/** One rename, as `Store.renameHandle` applies it. */
+export interface HandleRename {
+  principal: PrincipalId;
+  handle: Handle;
+  previousHandle: Handle;
+  changedTs: number;
+  /** End of the reservation of `previousHandle`. */
+  movedUntilTs: number;
+}
+
+/**
+ * The handle shown for a principal of another server, with the time it
+ * changed (spec/02 Section 3, rule 8). Keyed by the principal ID.
+ */
+export interface PeerHandle {
+  principal: PrincipalId;
+  handle: Handle;
+  changedTs: number;
 }
 
 /** A received knock and its answer. */
@@ -170,13 +203,33 @@ export class StoreConflict extends Error {
 /** Storage used by a homeserver. Every method may be asynchronous. */
 export interface Store {
   principal(id: PrincipalId): Promise<Principal | undefined>;
+  /** The local principal that has `handle` now. Old handles are in `movedHandle`. */
   principalByHandle(handle: Handle): Promise<Principal | undefined>;
+  /**
+   * Inserts a new principal, or updates an existing one. For an existing
+   * principal the store MUST keep its stored `handle` and `handleChangedTs`,
+   * so that a write based on an older read cannot undo a rename.
+   */
   putPrincipal(p: Principal): Promise<void>;
+  /**
+   * Applies a rename at once: the principal gets `handle` and `changedTs`,
+   * `previousHandle` is reserved until `movedUntilTs`, and a reservation of
+   * `handle` held by the same principal ends. The homeserver has checked that
+   * no other principal holds `handle`.
+   */
+  renameHandle(rename: HandleRename): Promise<void>;
+  /** The reservation of an old handle, expired or not. */
+  movedHandle(handle: Handle): Promise<MovedHandle | undefined>;
+  /** The handle shown for a principal of another server. */
+  peerHandle(principal: PrincipalId): Promise<PeerHandle | undefined>;
+  putPeerHandle(p: PeerHandle): Promise<void>;
   knock(id: Opaque): Promise<KnockRecord | undefined>;
   knocks(): Promise<KnockRecord[]>;
   putKnock(k: KnockRecord): Promise<void>;
   grant(id: GrantId): Promise<GrantRecord | undefined>;
   grantsForAgent(agent: PrincipalId): Promise<GrantRecord[]>;
+  /** Grants where `principal` is the issuer, the grantee or the agent. */
+  grantsOf(principal: PrincipalId): Promise<GrantRecord[]>;
   putGrant(g: GrantRecord): Promise<void>;
   /** A conversation with its events and tasks, or undefined. */
   conversation(id: ConversationId): Promise<Conversation | undefined>;
@@ -211,6 +264,8 @@ export class MemoryStore implements Store {
   readonly #conversations = new Map<string, Conversation>();
   readonly #transactions = new Map<string, TransactionResult>();
   readonly #approvals = new Map<string, ApprovalRecord>();
+  readonly #moved = new Map<string, MovedHandle>();
+  readonly #peers = new Map<string, PeerHandle>();
 
   async principal(id: PrincipalId) {
     return copy(this.#principals.get(id));
@@ -220,7 +275,34 @@ export class MemoryStore implements Store {
     return undefined;
   }
   async putPrincipal(p: Principal) {
-    this.#principals.set(p.id, structuredClone(p));
+    const stored = this.#principals.get(p.id);
+    const next = structuredClone(p);
+    if (stored) {
+      next.handle = stored.handle;
+      next.handleChangedTs = stored.handleChangedTs;
+    }
+    this.#principals.set(p.id, next);
+  }
+  async renameHandle(r: HandleRename) {
+    const p = this.#principals.get(r.principal);
+    if (!p) throw new Error(`principal ${r.principal} does not exist`);
+    p.handle = r.handle;
+    p.handleChangedTs = r.changedTs;
+    if (this.#moved.get(r.handle)?.principal === r.principal) this.#moved.delete(r.handle);
+    this.#moved.set(r.previousHandle, {
+      handle: r.previousHandle,
+      principal: r.principal,
+      untilTs: r.movedUntilTs,
+    });
+  }
+  async movedHandle(handle: Handle) {
+    return copy(this.#moved.get(handle));
+  }
+  async peerHandle(principal: PrincipalId) {
+    return copy(this.#peers.get(principal));
+  }
+  async putPeerHandle(p: PeerHandle) {
+    this.#peers.set(p.principal, structuredClone(p));
   }
   async knock(id: Opaque) {
     return copy(this.#knocks.get(id));
@@ -237,6 +319,16 @@ export class MemoryStore implements Store {
   async grantsForAgent(agent: PrincipalId) {
     return [...this.#grants.values()]
       .filter((g) => g.grant.agent === agent)
+      .map((g) => structuredClone(g));
+  }
+  async grantsOf(principal: PrincipalId) {
+    return [...this.#grants.values()]
+      .filter(
+        (g) =>
+          g.grant.issuer === principal ||
+          g.grant.grantee === principal ||
+          g.grant.agent === principal,
+      )
       .map((g) => structuredClone(g));
   }
   async putGrant(g: GrantRecord) {

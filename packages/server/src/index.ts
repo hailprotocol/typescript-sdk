@@ -9,6 +9,9 @@
  * through `HomeserverDeps.lock` and `HomeserverDeps.deliver`, and agents may
  * answer later through `Homeserver.reportTask`.
  *
+ * Handle renames: `renameHandle`, `deps.deliverHandle` and the handle
+ * update endpoint (spec/09 Section 6).
+ *
  * Not covered yet: a retry queue of its own, media storage,
  * redaction handling, group conversations with more than two servers and
  * the full A2A surface.
