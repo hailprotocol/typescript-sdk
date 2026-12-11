@@ -272,10 +272,11 @@ describe("TypeScript and Rust homeservers", () => {
       { server: "ara.ax", knockId: status.knockId },
     );
     assert.equal(accepted.status, "accepted");
+    // One direct conversation per pair (spec/06 Section 1.1): the knock back
+    // names the conversation of the first test, hosted on the Rust side.
     const conv2 = accepted.conversation as ConversationId;
-    assert.ok(conv2.endsWith(":ara.ax"));
+    assert.equal(conv2, conv1);
 
-    await rust("join", { conversation: conv2 });
     await rust("sendText", { conversation: conv2, text: "Hello from the Rust side." });
     await rust("requestTask", {
       conversation: conv2,
@@ -284,10 +285,11 @@ describe("TypeScript and Rust homeservers", () => {
       grantId: accepted.grantId,
     });
 
-    const host = (await ara.conversation(conv2))?.events ?? [];
-    assert.deepEqual(states(host), ["TASK_STATE_WORKING", "TASK_STATE_COMPLETED"]);
-    const rustCopy = await rust<HailEvent[]>("events", { conversation: conv2 });
-    assert.deepEqual(rustCopy, host, "the Rust copy is byte for byte the TypeScript host log");
+    const host = await rust<HailEvent[]>("events", { conversation: conv2 });
+    assert.deepEqual(states(host).slice(-2), ["TASK_STATE_WORKING", "TASK_STATE_COMPLETED"]);
+    const rustCopy = host;
+    const tsCopy = (await ara.conversation(conv2))?.events ?? [];
+    assert.deepEqual(tsCopy, host, "the TypeScript copy is byte for byte the Rust host log");
     assert.match(
       JSON.stringify(rustCopy.find((e) => e.type === "hail.task.artifact")?.content),
       /Summary of: notes of Monday/,
