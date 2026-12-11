@@ -36,7 +36,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
+          # No registry-url: it writes an .npmrc with a placeholder NODE_AUTH_TOKEN,
+          # and a failed OIDC exchange then falls back to that token silently.
       - name: The tag matches every package version
         run: node scripts/release.mjs check "$GITHUB_REF_NAME"
       - run: pnpm install --frozen-lockfile
@@ -56,3 +57,6 @@ jobs:
         run: pnpm test
       - name: Publish core, signature, client and server
         run: node scripts/release.mjs publish
+        env:
+          # Shows the OIDC exchange with the registry when it fails.
+          NPM_CONFIG_LOGLEVEL: verbose
