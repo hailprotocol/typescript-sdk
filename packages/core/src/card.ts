@@ -23,6 +23,8 @@ export type ContactPolicy = "owner" | "organization" | "contacts" | "knock" | "o
 export interface HailParams {
   principalId: PrincipalId;
   handle: Handle;
+  /** When the principal got `handle`, by its homeserver clock (spec/10 Section 1). */
+  handleChangedTs: number;
   kind: PrincipalKind;
   owner?: PrincipalId;
   contactPolicy: ContactPolicy;

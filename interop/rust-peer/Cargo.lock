@@ -281,7 +281,7 @@ dependencies = [
 [[package]]
 name = "hailprotocol-client"
 version = "0.1.0"
-source = "git+https://github.com/hailprotocol/rust-sdk?rev=2ebc06bc34ff242590e0b931ad82e3a4a48a39eb#2ebc06bc34ff242590e0b931ad82e3a4a48a39eb"
+source = "git+https://github.com/hailprotocol/rust-sdk?rev=6b3900b9c9ec6aac11f6188f8f426d00a52e3da9#6b3900b9c9ec6aac11f6188f8f426d00a52e3da9"
 dependencies = [
  "async-trait",
  "hailprotocol-core",
@@ -295,7 +295,7 @@ dependencies = [
 [[package]]
 name = "hailprotocol-core"
 version = "0.1.0"
-source = "git+https://github.com/hailprotocol/rust-sdk?rev=2ebc06bc34ff242590e0b931ad82e3a4a48a39eb#2ebc06bc34ff242590e0b931ad82e3a4a48a39eb"
+source = "git+https://github.com/hailprotocol/rust-sdk?rev=6b3900b9c9ec6aac11f6188f8f426d00a52e3da9#6b3900b9c9ec6aac11f6188f8f426d00a52e3da9"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -310,7 +310,7 @@ dependencies = [
 [[package]]
 name = "hailprotocol-server"
 version = "0.1.0"
-source = "git+https://github.com/hailprotocol/rust-sdk?rev=2ebc06bc34ff242590e0b931ad82e3a4a48a39eb#2ebc06bc34ff242590e0b931ad82e3a4a48a39eb"
+source = "git+https://github.com/hailprotocol/rust-sdk?rev=6b3900b9c9ec6aac11f6188f8f426d00a52e3da9#6b3900b9c9ec6aac11f6188f8f426d00a52e3da9"
 dependencies = [
  "async-trait",
  "axum",
@@ -327,7 +327,7 @@ dependencies = [
 [[package]]
 name = "hailprotocol-signature"
 version = "0.1.0"
-source = "git+https://github.com/hailprotocol/rust-sdk?rev=2ebc06bc34ff242590e0b931ad82e3a4a48a39eb#2ebc06bc34ff242590e0b931ad82e3a4a48a39eb"
+source = "git+https://github.com/hailprotocol/rust-sdk?rev=6b3900b9c9ec6aac11f6188f8f426d00a52e3da9#6b3900b9c9ec6aac11f6188f8f426d00a52e3da9"
 dependencies = [
  "getrandom",
  "hailprotocol-core",

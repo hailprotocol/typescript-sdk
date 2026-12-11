@@ -578,7 +578,7 @@ export class Homeserver {
    */
   async peerCard(principal: PrincipalId): Promise<{ card: AgentCard; params: HailParams }> {
     const answer = await this.client.card(principal);
-    await this.#learnHandle(principal, answer.params.handle, this.#now());
+    await this.#learnHandle(principal, answer.params.handle, answer.params.handleChangedTs);
     return answer;
   }
 
@@ -588,7 +588,7 @@ export class Homeserver {
    */
   async resolveHandle(handle: Handle): Promise<Resolve> {
     const answer = await this.client.resolve(handle);
-    await this.#learnHandle(answer.principalId, answer.handle, this.#now());
+    await this.#learnHandle(answer.principalId, answer.handle, answer.handleChangedTs);
     return answer;
   }
 
@@ -716,7 +716,7 @@ export class Homeserver {
     if (this.#isLocal(p)) return (await this.store.principal(p))?.owner;
     if (this.#owners.has(p)) return this.#owners.get(p);
     const { params } = await this.client.card(p);
-    await this.#learnHandle(p, params.handle, this.#now());
+    await this.#learnHandle(p, params.handle, params.handleChangedTs);
     const owner = params.kind === "agent" ? params.owner : undefined;
     this.#owners.set(p, owner);
     return owner;
@@ -740,6 +740,7 @@ export class Homeserver {
     if (!this.#visibleTo(p, origin)) throw notFound();
     return {
       handle: p.handle,
+      handleChangedTs: p.handleChangedTs,
       principalId: p.id,
       kind: p.kind,
       cardUrl: `https://${this.config.apiHost}${FEDERATION_PREFIX}/principals/${encodePath(p.id)}/card`,
@@ -751,6 +752,7 @@ export class Homeserver {
     const params: Record<string, unknown> = {
       principalId: p.id,
       handle: p.handle,
+      handleChangedTs: p.handleChangedTs,
       kind: p.kind,
       contactPolicy: p.contactPolicy,
     };

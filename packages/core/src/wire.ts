@@ -39,6 +39,8 @@ export interface ServerInfo {
 /** `GET resolve/{handle}`. */
 export interface Resolve {
   handle: Handle;
+  /** When the principal got `handle`, by its homeserver clock. */
+  handleChangedTs: number;
   principalId: PrincipalId;
   kind: PrincipalKind;
   cardUrl: string;

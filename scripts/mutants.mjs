@@ -347,7 +347,7 @@ const mutants = [
   [
     "handle-card-no-catch-up",
     "server/src/homeserver.ts",
-    "await this.#learnHandle(principal, answer.params.handle, this.#now());",
+    "await this.#learnHandle(principal, answer.params.handle, answer.params.handleChangedTs);",
     "",
     "server",
   ],
@@ -370,6 +370,20 @@ const mutants = [
     "client/src/client.ts",
     "serverNameOf(e.handle as Handle) === server &&",
     "",
+    "server",
+  ],
+  [
+    "handle-card-uses-own-clock",
+    "server/src/homeserver.ts",
+    "await this.#learnHandle(principal, answer.params.handle, answer.params.handleChangedTs);",
+    "await this.#learnHandle(principal, answer.params.handle, this.#now() + 10_000);",
+    "server",
+  ],
+  [
+    "handle-changed-ts-not-served",
+    "server/src/homeserver.ts",
+    "      handleChangedTs: p.handleChangedTs,\n      principalId: p.id,",
+    "      handleChangedTs: 0,\n      principalId: p.id,",
     "server",
   ],
 ];

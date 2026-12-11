@@ -155,6 +155,7 @@ describe("handle rename", () => {
         status: 200,
         body: {
           handle: "@taken:other.example.com",
+          handleChangedTs: 1,
           principalId: w.krisamin,
           kind: "person",
           cardUrl: "https://ara.ax/x",
@@ -220,6 +221,32 @@ describe("handle rename", () => {
     );
     assert.equal(late.status, 200);
     assert.equal(await w.example.handleOf(w.krisaminAgent), NEW);
+  });
+
+  it("a card read just before a rename does not hide the update, whatever the reader's clock", async () => {
+    const queued: [ServerName, HandleUpdate][] = [];
+    const w = await world({
+      ara: {
+        deliverHandle: async (server, u) => {
+          queued.push([server, u]);
+        },
+      },
+    });
+    await connect(w, "auto", check);
+    // example.com misses the first rename and catches up from the card.
+    const first = await w.ara.renameHandle(w.krisaminAgent, "krisamin.helper");
+    w.clock.advance(5000);
+    const { params } = await w.example.peerCard(w.krisaminAgent);
+    assert.deepEqual([params.handle, params.handleChangedTs], [NEW, first.changedTs]);
+    assert.equal(await w.example.handleOf(w.krisaminAgent), NEW);
+    // The next rename has a time of ara.ax no later than when
+    // example.com read the card, and still wins.
+    const second = await w.ara.renameHandle(w.krisaminAgent, "krisamin.third");
+    await w.ara.deliverHandleNow("example.com" as ServerName, second);
+    assert.equal(await w.example.handleOf(w.krisaminAgent), "@krisamin.third:ara.ax");
+    const r = await w.example.resolveHandle("@krisamin.third:ara.ax" as Handle);
+    assert.equal(r.handleChangedTs, second.changedTs);
+    assert.equal(queued.length, 2);
   });
 
   it("putPrincipal keeps the stored handle, so a stale write cannot undo a rename", async () => {
